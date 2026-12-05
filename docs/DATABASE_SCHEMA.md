@@ -1,0 +1,483 @@
+# PlaceME — Database Schema & Entity Relationship Plan
+
+> **Database Engine:** PostgreSQL 16  
+> **ORM / Migration Tool:** SQLAlchemy 2.x + Alembic (strictly migration-driven; no `create_all()` at runtime)  
+> **Primary Keys:** `UUID` across all entities
+
+---
+
+## 1. Schema Design Principles
+
+1. **UUID Primary Keys:** Every table uses `id UUID PRIMARY KEY DEFAULT gen_random_uuid()` (generated in PostgreSQL or via application `uuid.uuid4()`), preventing enumeration attacks and simplifying distributed/import workflows.
+2. **Explicit Multi-Tenant Ownership:**
+   - Every tenant-owned table includes `tenant_id UUID NOT NULL REFERENCES tenants(id)`.
+   - Composite unique keys `(tenant_id, id)` allow **composite foreign keys** (`FOREIGN KEY (tenant_id, student_id) REFERENCES student_profiles(tenant_id, id)`), guaranteeing at the database level that a row in Tenant A can never reference an entity in Tenant B.
+   - **Global Catalog Tables:** `tenants`, `users`, `organizations`, `skill_categories`, and canonical `skills` (`tenant_id IS NULL`) live outside single-tenant isolation; custom tenant skills set `tenant_id NOT NULL`.
+3. **PostgreSQL Row-Level Security (RLS):**
+   - Tenant-owned tables enable `ALTER TABLE ... ENABLE ROW LEVEL SECURITY;`.
+   - Standard policies check `tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`.
+   - Platform-level operations use an explicit, audited bypass role/function rather than disabling RLS globally.
+4. **Immutability & Snapshots:**
+   - `eligibility_rule_versions`, `eligibility_evaluations`, `audit_logs`, and `assessment_attempts` (once submitted) are append-only/immutable to preserve placement auditability.
+5. **Standard Timestamps:** All mutable tables carry `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` and `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`.
+
+---
+
+## 2. Entity Relationship Overview
+
+```mermaid
+erDiagram
+    TENANTS ||--o{ TENANT_MEMBERSHIPS : has
+    USERS ||--o{ TENANT_MEMBERSHIPS : holds
+    USERS ||--o{ REFRESH_SESSIONS : owns
+
+    TENANTS ||--o{ STUDENT_PROFILES : scopes
+    USERS ||--o{ STUDENT_PROFILES : represents
+    STUDENT_PROFILES ||--o{ GITHUB_CONNECTIONS : authorizes
+    GITHUB_CONNECTIONS ||--o{ GITHUB_AUTHORIZED_REPOS : scopes
+    GITHUB_CONNECTIONS ||--o{ INTEGRATION_SYNC_JOBS : triggers
+
+    SKILL_CATEGORIES ||--o{ SKILLS : groups
+    STUDENT_PROFILES ||--o{ EVIDENCE_ITEMS : submits
+    EVIDENCE_ITEMS ||--o{ EVIDENCE_SKILL_CLAIMS : claims
+    SKILLS ||--o{ EVIDENCE_SKILL_CLAIMS : referenced_by
+    STUDENT_PROFILES ||--o{ STUDENT_SKILL_PROFILES : achieves
+    SKILLS ||--o{ STUDENT_SKILL_PROFILES : tracks
+
+    TENANTS ||--o{ JOB_ROLES : defines
+    JOB_ROLES ||--o{ JOB_ROLE_SKILLS : requires
+    SKILLS ||--o{ JOB_ROLE_SKILLS : required_in
+    STUDENT_PROFILES ||--o{ SKILL_GAP_SNAPSHOTS : evaluated_for
+    JOB_ROLES ||--o{ SKILL_GAP_SNAPSHOTS : targets
+    STUDENT_PROFILES ||--o{ LEARNING_PATHS : follows
+    LEARNING_PATHS ||--o{ LEARNING_PATH_ITEMS : contains
+
+    ASSESSMENTS ||--o{ ASSESSMENT_QUESTIONS : contains
+    ASSESSMENTS ||--o{ ASSESSMENT_ATTEMPTS : taken_in
+    STUDENT_PROFILES ||--o{ ASSESSMENT_ATTEMPTS : submits
+
+    ORGANIZATIONS ||--o{ PLACEMENT_DRIVES : sponsors
+    TENANTS ||--o{ PLACEMENT_DRIVES : hosts
+    PLACEMENT_DRIVES ||--o{ ELIGIBILITY_RULE_VERSIONS : versions
+    PLACEMENT_DRIVES ||--o{ DRIVE_APPLICATIONS : receives
+    STUDENT_PROFILES ||--o{ DRIVE_APPLICATIONS : submits
+    DRIVE_APPLICATIONS ||--o{ ELIGIBILITY_EVALUATIONS : produces
+    ELIGIBILITY_RULE_VERSIONS ||--o{ ELIGIBILITY_EVALUATIONS : evaluates_with
+
+    STUDENT_PROFILES ||--o{ CONSENT_RECORDS : grants
+    TENANTS ||--o{ AUDIT_LOGS : records
+    TENANTS ||--o{ FAIRNESS_METRIC_SNAPSHOTS : aggregates
+    TENANTS ||--o{ REPORTS : generates
+```
+
+---
+
+## 3. Detailed Table Specifications
+
+### Domain A: Multi-Tenancy & Identity (`identity`)
+
+#### `tenants` (Global)
+Represents an educational institution / campus workspace.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `slug` | `VARCHAR(64)` | `NOT NULL, UNIQUE` | URL/header-safe identifier |
+| `name` | `VARCHAR(200)` | `NOT NULL` | Display name |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'active'` | `active`, `suspended`, `archived` |
+| `settings` | `JSONB` | `NOT NULL DEFAULT '{}'` | Grading scale, blind-screening defaults |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `users` (Global)
+Represents an authenticated human identity across the platform.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `email` | `VARCHAR(320)` | `NOT NULL, UNIQUE` | Normalized lowercase |
+| `password_hash` | `TEXT` | `NOT NULL` | Argon2id hash |
+| `full_name` | `VARCHAR(200)` | `NOT NULL` | |
+| `is_platform_admin` | `BOOLEAN` | `NOT NULL DEFAULT false` | Platform governance only |
+| `is_active` | `BOOLEAN` | `NOT NULL DEFAULT true` | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `tenant_memberships` (Tenant-Scoped)
+Maps users to tenants with explicit roles (enables recruiters or alumni/admins to belong to specific campuses without global leakage).
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL, FK -> tenants(id)` | |
+| `user_id` | `UUID` | `NOT NULL, FK -> users(id)` | |
+| `role` | `VARCHAR(32)` | `NOT NULL` | `tenant_admin`, `verifier`, `recruiter`, `student` |
+| `organization_id` | `UUID` | `NULL, FK -> organizations(id)` | Required when `role = 'recruiter'` |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'active'` | `active`, `invited`, `revoked` |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| **Constraints** | | `UNIQUE(tenant_id, user_id, role)` | |
+
+#### `refresh_sessions` (Global, User-Owned)
+Tracks rotating refresh tokens bound to HttpOnly cookies for instant session revocation.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `user_id` | `UUID` | `NOT NULL, FK -> users(id)` | |
+| `active_tenant_id` | `UUID` | `NULL, FK -> tenants(id)` | Last selected tenant |
+| `token_hash` | `VARCHAR(128)` | `NOT NULL, UNIQUE` | SHA-256 of opaque refresh token |
+| `expires_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| `revoked_at` | `TIMESTAMPTZ` | `NULL` | Set on logout or token reuse detection |
+| `user_agent` / `ip_address` | `VARCHAR` | `NULL` | Security auditing |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+---
+
+### Domain B: Student Profiles & GitHub Integration (`students`, `github_integration`)
+
+#### `student_profiles` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL, FK -> tenants(id)` | `UNIQUE(tenant_id, id)` for composite FKs |
+| `user_id` | `UUID` | `NOT NULL, FK -> users(id)` | `UNIQUE(tenant_id, user_id)` |
+| `roll_number` | `VARCHAR(64)` | `NOT NULL` | `UNIQUE(tenant_id, roll_number)` |
+| `department` | `VARCHAR(100)` | `NOT NULL` | e.g., `CSE`, `ECE` |
+| `degree_program` | `VARCHAR(100)` | `NOT NULL` | e.g., `B.Tech` |
+| `graduation_year` | `INTEGER` | `NOT NULL` | Indexed for eligibility/cohorts |
+| `cgpa` | `NUMERIC(4,2)` | `NOT NULL DEFAULT 0.00` | Validated `0.00 <= cgpa <= 10.00` |
+| `active_backlogs` | `INTEGER` | `NOT NULL DEFAULT 0` | `>= 0` |
+| `headline` | `VARCHAR(240)` | `NULL` | |
+| `target_role_ids` | `JSONB` | `NOT NULL DEFAULT '[]'` | Student career preferences |
+| `fairness_cohort_key` | `VARCHAR(64)` | `NULL` | Optional anonymized group tag for disparity checks |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `github_connections` (Tenant-Owned)
+Stores server-side encrypted OAuth/App tokens; **never exposed in API DTOs**.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `student_id` | `UUID` | `NOT NULL` | `UNIQUE(tenant_id, student_id)` |
+| `github_user_id` | `BIGINT` | `NOT NULL` | |
+| `github_username` | `VARCHAR(100)` | `NOT NULL` | |
+| `installation_id` | `BIGINT` | `NULL` | GitHub App installation ID if applicable |
+| `encrypted_access_token` | `TEXT` | `NULL` | Cleared/NULLed upon revocation |
+| `token_key_version` | `VARCHAR(16)` | `NOT NULL DEFAULT 'v1'` | Supports encryption key rotation |
+| `scopes_granted` | `TEXT[]` | `NOT NULL DEFAULT '{}'` | Strictly read-only scopes recorded |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'active'` | `active`, `revoked`, `expired` |
+| `authorized_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| `revoked_at` | `TIMESTAMPTZ` | `NULL` | |
+
+#### `github_authorized_repos` (Tenant-Owned)
+Explicit student allowlist of repositories permitted for read-only metadata sync.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `connection_id` | `UUID` | `NOT NULL, FK -> github_connections(id)` | |
+| `repo_external_id` | `BIGINT` | `NOT NULL` | GitHub repository ID |
+| `full_name` | `VARCHAR(255)` | `NOT NULL` | `owner/repo` |
+| `default_branch` | `VARCHAR(100)` | `NOT NULL DEFAULT 'main'` | |
+| `is_private` | `BOOLEAN` | `NOT NULL DEFAULT false` | |
+| `is_enabled` | `BOOLEAN` | `NOT NULL DEFAULT true` | Student can toggle off anytime |
+| `last_synced_at` | `TIMESTAMPTZ` | `NULL` | |
+| **Constraints** | | `UNIQUE(connection_id, repo_external_id)` | |
+
+#### `integration_sync_jobs` (Tenant-Owned)
+Tracks non-blocking repository analysis jobs.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `connection_id` | `UUID` | `NOT NULL, FK -> github_connections(id)` | |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'pending'` | `pending`, `running`, `completed`, `failed` |
+| `repos_processed` | `INTEGER` | `NOT NULL DEFAULT 0` | |
+| `summary_payload` | `JSONB` | `NOT NULL DEFAULT '{}'` | Extracted languages, manifests, commit stats |
+| `error_message` | `TEXT` | `NULL` | Sanitized error only (no tokens) |
+| `started_at` / `completed_at` / `created_at` | `TIMESTAMPTZ` | | |
+
+---
+
+### Domain C: Skill Taxonomy & Evidence (`taxonomy`, `evidence`)
+
+#### `skill_categories` (Catalog — Global or Tenant)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NULL, FK -> tenants(id)` | `NULL` = canonical platform category |
+| `slug` | `VARCHAR(80)` | `NOT NULL` | `UNIQUE(COALESCE(tenant_id, zero_uuid), slug)` |
+| `name` | `VARCHAR(120)` | `NOT NULL` | e.g., `Backend Engineering`, `Databases` |
+
+#### `skills` (Catalog — Global or Tenant)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NULL, FK -> tenants(id)` | `NULL` = canonical skill |
+| `category_id` | `UUID` | `NOT NULL, FK -> skill_categories(id)` | |
+| `slug` | `VARCHAR(100)` | `NOT NULL` | e.g., `python`, `postgresql`, `react` |
+| `name` | `VARCHAR(150)` | `NOT NULL` | |
+| `aliases` | `TEXT[]` | `NOT NULL DEFAULT '{}'` | For deterministic/rule-based matching |
+| `proficiency_scale_max` | `INTEGER` | `NOT NULL DEFAULT 5` | Standard 1–5 scale |
+| `is_active` | `BOOLEAN` | `NOT NULL DEFAULT true` | |
+
+#### `evidence_items` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `source_type` | `VARCHAR(32)` | `NOT NULL` | `github_repo`, `project`, `certification`, `internship`, `assessment` |
+| `title` | `VARCHAR(240)` | `NOT NULL` | |
+| `description` | `TEXT` | `NULL` | |
+| `external_url` | `TEXT` | `NULL` | Validated `https://` URL |
+| `source_metadata` | `JSONB` | `NOT NULL DEFAULT '{}'` | e.g., GitHub repo stats, commit count, manifests |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'draft'` | `draft`, `submitted`, `under_review`, `verified`, `rejected`, `revoked` |
+| `submitted_at` | `TIMESTAMPTZ` | `NULL` | |
+| `reviewed_by` | `UUID` | `NULL, FK -> users(id)` | |
+| `reviewed_at` | `TIMESTAMPTZ` | `NULL` | |
+| `review_rationale` | `TEXT` | `NULL` | Mandatory on rejection/revocation |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `evidence_skill_claims` (Tenant-Owned)
+Links an evidence item to claimed skills and verified proficiency levels.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `evidence_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, evidence_id)` |
+| `skill_id` | `UUID` | `NOT NULL, FK -> skills(id)` | |
+| `claimed_level` | `INTEGER` | `NOT NULL` | `1..5` |
+| `verified_level` | `INTEGER` | `NULL` | Populated only when `evidence.status = 'verified'` |
+| `claim_origin` | `VARCHAR(24)` | `NOT NULL DEFAULT 'student'` | `student`, `github_manifest`, `ai_suggested`, `assessment` |
+| **Constraints** | | `UNIQUE(evidence_id, skill_id)` | |
+
+#### `student_skill_profiles` (Tenant-Owned, Materialized/Deterministic Rollup)
+Aggregated verified competency state per student per skill. Updated deterministically whenever evidence or assessments are verified/revoked.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `skill_id` | `UUID` | `NOT NULL, FK -> skills(id)` | |
+| `verified_level` | `INTEGER` | `NOT NULL DEFAULT 0` | `0..5` (max or weighted deterministic rollup) |
+| `verification_sources_count` | `INTEGER` | `NOT NULL DEFAULT 0` | Count of verified evidence/assessment sources |
+| `last_verified_at` | `TIMESTAMPTZ` | `NULL` | |
+| **Constraints** | | `UNIQUE(tenant_id, student_id, skill_id)` | |
+
+---
+
+### Domain D: Job Roles, Skill-Gap, Assessments & Learning (`job_roles`, `skill_gap`, `assessments`)
+
+#### `job_roles` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `title` | `VARCHAR(160)` | `NOT NULL` | e.g., `Backend Software Engineer` |
+| `level` | `VARCHAR(48)` | `NOT NULL DEFAULT 'entry'` | `intern`, `entry`, `associate` |
+| `description` | `TEXT` | `NULL` | Raw JD text (optional) |
+| `created_by` | `UUID` | `NOT NULL, FK -> users(id)` | |
+| `is_active` | `BOOLEAN` | `NOT NULL DEFAULT true` | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `job_role_skills` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `job_role_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, job_role_id)` |
+| `skill_id` | `UUID` | `NOT NULL, FK -> skills(id)` | |
+| `required_level` | `INTEGER` | `NOT NULL` | `1..5` |
+| `weight` | `NUMERIC(5,2)` | `NOT NULL DEFAULT 1.00` | Used in deterministic gap score |
+| `is_mandatory` | `BOOLEAN` | `NOT NULL DEFAULT false` | |
+| **Constraints** | | `UNIQUE(job_role_id, skill_id)` | |
+
+#### `assessments` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `skill_id` | `UUID` | `NOT NULL, FK -> skills(id)` | Primary skill verified |
+| `title` | `VARCHAR(200)` | `NOT NULL` | |
+| `duration_minutes` | `INTEGER` | `NOT NULL` | |
+| `pass_percentage` | `NUMERIC(5,2)` | `NOT NULL` | |
+| `awarded_level` | `INTEGER` | `NOT NULL` | Skill level awarded on pass (`1..5`) |
+| `is_published` | `BOOLEAN` | `NOT NULL DEFAULT false` | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `assessment_questions` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `assessment_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, assessment_id)` |
+| `prompt` | `TEXT` | `NOT NULL` | |
+| `question_type` | `VARCHAR(24)` | `NOT NULL` | `single_choice`, `multi_choice` |
+| `options` | `JSONB` | `NOT NULL` | Array of `{id, label}` |
+| `correct_option_ids` | `JSONB` | `NOT NULL` | Never returned during active attempt |
+| `points` | `INTEGER` | `NOT NULL DEFAULT 1` | |
+
+#### `assessment_attempts` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `assessment_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, assessment_id)` |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'in_progress'` | `in_progress`, `submitted`, `expired` |
+| `answers` | `JSONB` | `NOT NULL DEFAULT '{}'` | Submitted option map |
+| `score_earned` | `NUMERIC(6,2)` | `NULL` | Deterministic score |
+| `score_total` | `NUMERIC(6,2)` | `NULL` | |
+| `passed` | `BOOLEAN` | `NULL` | |
+| `started_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| `submitted_at` | `TIMESTAMPTZ` | `NULL` | |
+
+#### `skill_gap_snapshots` (Tenant-Owned)
+Persisted deterministic gap analysis results for explainability and tracking progress over time.
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `job_role_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, job_role_id)` |
+| `readiness_score` | `NUMERIC(5,2)` | `NOT NULL` | `0.00..100.00` deterministic weighted score |
+| `gap_breakdown` | `JSONB` | `NOT NULL` | Per-skill `{skill_id, required, verified, gap, weight, mandatory_met}` |
+| `computed_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `learning_paths` & `learning_path_items` (Tenant-Owned)
+- `learning_paths`: `(id, tenant_id, student_id, job_role_id, gap_snapshot_id, title, generation_mode ['deterministic'|'ai_assisted'], status, created_at, updated_at)`
+- `learning_path_items`: `(id, tenant_id, learning_path_id, skill_id, title, resource_url, resource_type, priority_order, status ['pending'|'in_progress'|'completed'], completed_at)`
+
+---
+
+### Domain E: Placement Drives, Eligibility & Recruiter Search (`drives`, `recruiter`)
+
+#### `organizations` (Global Partner Directory)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `name` | `VARCHAR(200)` | `NOT NULL` | Company name |
+| `domain` | `VARCHAR(160)` | `NULL, UNIQUE` | Verified corporate domain |
+| `industry` | `VARCHAR(120)` | `NULL` | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `placement_drives` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `organization_id` | `UUID` | `NOT NULL, FK -> organizations(id)` | |
+| `job_role_id` | `UUID` | `NULL` | Composite FK `(tenant_id, job_role_id)` |
+| `title` | `VARCHAR(200)` | `NOT NULL` | |
+| `description` | `TEXT` | `NULL` | |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'draft'` | `draft`, `open`, `closed`, `completed`, `cancelled` |
+| `application_deadline` | `TIMESTAMPTZ` | `NULL` | |
+| `blind_screening_enabled` | `BOOLEAN` | `NOT NULL DEFAULT false` | Hides PII during initial recruiter review |
+| `active_rule_version_id` | `UUID` | `NULL` | Published eligibility rule version |
+| `created_by` | `UUID` | `NOT NULL, FK -> users(id)` | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `eligibility_rule_versions` (Tenant-Owned, Immutable Once Published)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `drive_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, drive_id)` |
+| `version` | `INTEGER` | `NOT NULL` | Monotonic per drive (`UNIQUE(drive_id, version)`) |
+| `rules_spec` | `JSONB` | `NOT NULL` | Typed schema: `min_cgpa`, `max_backlogs`, `allowed_departments`, `graduation_years`, `required_skills` |
+| `is_published` | `BOOLEAN` | `NOT NULL DEFAULT false` | Immutable once `true` |
+| `published_by` | `UUID` | `NULL, FK -> users(id)` | |
+| `published_at` | `TIMESTAMPTZ` | `NULL` | |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `drive_applications` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `drive_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, drive_id)` |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `consent_record_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, consent_record_id)` |
+| `status` | `VARCHAR(24)` | `NOT NULL DEFAULT 'applied'` | `applied`, `eligible`, `ineligible`, `shortlisted`, `offered`, `withdrawn` |
+| `applied_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| **Constraints** | | `UNIQUE(drive_id, student_id)` | |
+
+#### `eligibility_evaluations` (Tenant-Owned, Immutable)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `drive_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, drive_id)` |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `rule_version_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, rule_version_id)` |
+| `is_eligible` | `BOOLEAN` | `NOT NULL` | Deterministic boolean result |
+| `input_snapshot` | `JSONB` | `NOT NULL` | CGPA, backlogs, verified skills at eval time |
+| `clause_results` | `JSONB` | `NOT NULL` | Array of `{clause, expected, actual, passed, reason}` |
+| `evaluated_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+
+#### `recruiter_shortlists` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `drive_id` | `UUID` | `NULL` | Optional drive association |
+| `recruiter_user_id` | `UUID` | `NOT NULL, FK -> users(id)` | |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `notes` | `TEXT` | `NULL` | |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| **Constraints** | | `UNIQUE(tenant_id, drive_id, recruiter_user_id, student_id)` | |
+
+---
+
+### Domain F: Governance, Consent, Fairness & Reporting (`governance`, `analytics`)
+
+#### `consent_records` (Tenant-Owned)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | `UNIQUE(tenant_id, id)` |
+| `tenant_id` | `UUID` | `NOT NULL` | |
+| `student_id` | `UUID` | `NOT NULL` | Composite FK `(tenant_id, student_id)` |
+| `purpose` | `VARCHAR(48)` | `NOT NULL` | `recruiter_discovery`, `drive_application`, `fairness_analytics` |
+| `scope_target_id` | `UUID` | `NULL` | e.g., `drive_id` or `organization_id`; `NULL` = general campus discovery |
+| `granted_at` | `TIMESTAMPTZ` | `NOT NULL` | |
+| `revoked_at` | `TIMESTAMPTZ` | `NULL` | Active iff `revoked_at IS NULL` |
+
+#### `audit_logs` (Tenant-Scoped, Append-Only)
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `tenant_id` | `UUID` | `NULL, FK -> tenants(id)` | `NULL` only for platform-level auth events |
+| `actor_user_id` | `UUID` | `NULL, FK -> users(id)` | |
+| `action` | `VARCHAR(100)` | `NOT NULL` | e.g., `evidence.verified`, `github.revoked`, `eligibility.evaluated` |
+| `resource_type` | `VARCHAR(64)` | `NOT NULL` | |
+| `resource_id` | `UUID` | `NULL` | |
+| `request_id` | `VARCHAR(64)` | `NULL` | HTTP request correlation ID |
+| `metadata` | `JSONB` | `NOT NULL DEFAULT '{}'` | Non-sensitive context diff/reason |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT now()` | Indexed `(tenant_id, created_at DESC)` |
+
+#### `fairness_metric_snapshots` (Tenant-Owned)
+- `(id, tenant_id, drive_id, cohort_dimension, group_label, sample_size, eligible_count, shortlisted_count, selection_rate, disparity_ratio, suppressed_below_k, computed_at)`
+- Rows with `sample_size < 5` set `suppressed_below_k = true` and mask sensitive rate fields.
+
+#### `reports` (Tenant-Owned)
+- `(id, tenant_id, report_type, requested_by, parameters, status ['pending'|'ready'|'failed'], artifact_path, created_at, completed_at)`
+
+---
+
+## 4. Deterministic State Machines
+
+### Evidence Item Lifecycle
+```text
+draft ──(student submit)──▶ submitted ──(verifier claim)──▶ under_review
+  ▲                             │                               │
+  └──(student revise)─────── rejected ◀──(verifier reject)──────┤
+                                                                ▼
+                                                            verified ──(admin/verifier revoke)──▶ revoked
+```
+*Only `verified` evidence contributes to `student_skill_profiles`. Transitioning to `rejected` or `revoked` triggers deterministic recalculation of `student_skill_profiles`.*
+
+### Placement Drive Lifecycle
+`draft` → `open` (requires at least one published `eligibility_rule_version`) → `closed` → `completed` (or `cancelled` from `draft`/`open`).
+
+---
+
+## 5. Indexing & Migration Strategy
+
+- **Tenant Prefix Indexes:** All tenant-owned tables place `tenant_id` as the leading column of composite indexes (e.g., `ix_evidence_tenant_student (tenant_id, student_id, status)`, `ix_audit_tenant_created (tenant_id, created_at DESC)`).
+- **JSONB Indexes:** GIN indexes only on queried fields (`eligibility_evaluations.clause_results` if needed later; avoid speculative GIN indexes on every JSONB column).
+- **Alembic Workflow:** Migrations live in `backend/alembic/versions/` with descriptive names (`0001_initial_identity_rls.py`), executed explicitly in CI and container startup/release steps (`uv run alembic upgrade head`).
