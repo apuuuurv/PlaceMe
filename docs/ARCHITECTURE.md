@@ -1,9 +1,39 @@
 # PlaceME — System Architecture
 
+> ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
+> This file is the teammate's **pre-implementation blueprint** (kept intact for design intent) with a new **§0 "Actual architecture"** that describes what the code really is. **Treat §1–§10 as PLANNED design** unless §0 or a section note says it is implemented. The original header below ("Architecture Blueprint (Pre-Implementation Review)") is preserved and remains accurate.
+> Binding rules live in [ENGINEERING_CONTRACTS.md](ENGINEERING_CONTRACTS.md); decisions in [DECISIONS.md](DECISIONS.md).
+
 > **Status:** Architecture Blueprint (Pre-Implementation Review)  
 > **Architecture Style:** Multi-Tenant Modular Monolith  
 > **Team Size:** 3 Engineers  
 > **Fixed Stack:** React + TypeScript + Vite + Tailwind CSS + shadcn/ui + React Router | Python 3.12 + FastAPI + Pydantic + SQLAlchemy 2.x + Alembic | PostgreSQL 16 | Docker Compose | `uv` + `npm`
+
+---
+
+## 0. Actual architecture (verified 2026-12-05)
+
+```mermaid
+flowchart LR
+    Browser["React SPA (Vite dev :5173)"] -->|"/api, /health proxy"| API["FastAPI :8000"]
+    API -->|"SQLAlchemy async + asyncpg"| DB[("PostgreSQL 16 :5432")]
+```
+
+| Aspect | Actual |
+|---|---|
+| Style | Modular monolith, one FastAPI process (`backend/app/main.py:create_app`) |
+| Modules implemented | `identity` (auth, sessions, tenants, memberships), `students` (minimal profile API). Layering: `router → service → repository → models` + `schemas`, `dependencies` (identity) |
+| Cross-cutting | `core/config.py` (pydantic-settings), `core/database.py` (async engine, pool, health), `core/security.py` (Argon2id, JWT, opaque tokens), `core/exceptions.py` (RFC 7807), `core/logging.py` (JSON + request id), `shared/base_model.py` (UUID/timestamp/tenant mixins) |
+| Not implemented | `github_integration`, `taxonomy`, `evidence`, `job_roles`, `skill_gap`, `assessments`, `drives`, `recruiter`, `governance`, `analytics`; adapters/protocols (`ai_protocols`, `JDParserAdapter`, `GitHubProvider`, `TenantScopedRepository`); background tasks; queue; cache |
+| Frontend | React 18 SPA, React Router 7, auth context + `ProtectedRoute`, `apiRequest` wrapper (cookies + CSRF header). Routes: `/`, `/login`, `/register`, `/unauthorized`, `/status`, `/student`, `/tnp`, `/recruiter`, `/assessor`, `/university-admin` (workspace pages are **placeholders**) |
+| Auth transport | HttpOnly cookies + double-submit CSRF ([ADR-0003](decisions/ADR-0003-cookie-session-authentication.md)) |
+| Tenant resolution | DB-verified membership per request ([ADR-0004](decisions/ADR-0004-membership-based-tenant-resolution.md)) |
+| Tenant isolation | Application-level `WHERE tenant_id` **plus** RLS policies on 2 tables — **RLS not runtime-enforced** because the app uses a superuser (KI-01; [ADR-0005](decisions/ADR-0005-postgresql-rls-tenant-isolation.md), [ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md)) |
+| Intelligence | None. No AI/ML/agent code |
+| Infrastructure | Docker Compose (postgres, backend, frontend); prod override and `nginx.conf` exist but are untested; 2 CI workflows |
+| Roles in code | `student`, `tnp_admin`, `recruiter`, `assessor`, `university_admin` |
+
+Details: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [API_CONTRACT.md §0](API_CONTRACT.md), [DATABASE_SCHEMA.md §0](DATABASE_SCHEMA.md).
 
 ---
 
@@ -22,6 +52,9 @@ The system is anchored on four core pillars:
 
 ## 2. Architectural Principles & Modular Monolith Design
 
+> **Status: PARTIAL.** Layering, UUID PKs, Alembic-only schema creation and explicit tenant context are followed. Service-interface-only cross-module access is **not enforced by tooling**. `app.current_tenant_id` is bound per transaction, but PostgreSQL does not enforce it for the superuser runtime role (KI-01). "Frontend handles presentation only" holds today because no business logic exists.
+
+
 PlaceME uses a **strictly bounded modular monolith** on the backend and a **feature-sliced SPA** on the frontend:
 
 - **No Premature Microservices:** All domain modules run inside a single FastAPI process, sharing one PostgreSQL 16 database with strict module boundaries. Communication between modules happens through explicit **Python service interfaces** (never cross-module ORM table joins or direct repository imports).
@@ -38,6 +71,9 @@ PlaceME uses a **strictly bounded modular monolith** on the backend and a **feat
 ---
 
 ## 3. Identified Architectural Conflicts & Resolutions
+
+> **Status: design rationale — resolutions are PLANNED unless noted.** Conflict 2 (cookie tokens) is **implemented**. Conflicts 1, 3, 4, 6, 7 concern unimplemented features. Conflict 5 (deterministic vs AI) is proposed in [ADR-0008](decisions/ADR-0008-deterministic-first-intelligence.md). The role names used here (`platform_admin`, `tenant_admin`, `verifier`, `auditor`) are not in code.
+
 
 Before writing implementation code, the following architectural tensions were identified and resolved:
 
@@ -87,6 +123,9 @@ Before writing implementation code, the following architectural tensions were id
 
 ## 4. Proposed System Architecture
 
+> **PLANNED design.** Only Identity/Auth, a minimal Student module and the PostgreSQL connection in this diagram exist (see §0). No adapters exist.
+
+
 ```mermaid
 flowchart TD
     Browser["React + TypeScript SPA (Vite + Tailwind + shadcn/ui)"]
@@ -125,6 +164,9 @@ flowchart TD
 ---
 
 ## 5. Proposed Repository & Folder Structure
+
+> **PLANNED structure.** The real structure is in [PROJECT_CONTEXT.md §6](PROJECT_CONTEXT.md). Differences include: no `tests/unit` / `tests/integration` split, no `ci-docker.yml`, no `shared/ai_protocols.py`, and most module folders do not exist.
+
 
 The repository keeps frontend and backend cleanly separated at the top level, with shared infrastructure and documentation:
 
@@ -213,6 +255,9 @@ PlaceMe/
 
 ## 6. Backend Module Responsibilities
 
+> **Status: 2 of 12 modules exist** — `identity` (PARTIAL: no tenant CRUD, no `platform_admin`) and `students` (PARTIAL). Modules 3–12 are **NOT IMPLEMENTED**.
+
+
 All 18 required modules are mapped onto cohesive domain modules without creating artificial microservice boundaries:
 
 | # | Domain Module | Planned Capabilities Covered | Core Responsibilities |
@@ -239,6 +284,9 @@ All 18 required modules are mapped onto cohesive domain modules without creating
 ---
 
 ## 7. Frontend Route & Page Plan
+
+> **Status: PLANNED, mostly NOT IMPLEMENTED.** Implemented routes are listed in §0 (e.g. `/student`, not `/student/dashboard`). `/select-tenant`, `/student/*` sub-pages, `/verifier/*`, `/admin/*` do not exist; tenant switching is a dropdown in `AppShell`.
+
 
 The React SPA uses React Router with layout shells enforcing role-based navigation and clear separation between UI presentation and backend business rules.
 
@@ -289,6 +337,9 @@ The React SPA uses React Router with layout shells enforcing role-based navigati
 
 ## 8. Intelligence Architecture (Deterministic vs. AI/ML Boundary)
 
+> **Status: PLANNED — NOT IMPLEMENTED.** There is no deterministic engine and no adapter. See [ADR-0008](decisions/ADR-0008-deterministic-first-intelligence.md) (Proposed).
+
+
 PlaceME enforces a strict boundary between **Deterministic Engines** and **AI/ML Adapters**:
 
 ### Deterministic Core (Mandatory, Auditable, Zero-Hallucination)
@@ -310,6 +361,9 @@ PlaceME enforces a strict boundary between **Deterministic Engines** and **AI/ML
 
 ## 9. Security, Privacy & Governance Considerations
 
+> **Status: PARTIAL — read each bullet against reality:** Argon2id ✔ implemented · HttpOnly cookies, no `localStorage` ✔ implemented · **"Multi-Tenant Defense in Depth … RLS … backed by `TenantScopedRepository`" — RLS NOT runtime-enforced (KI-01); `TenantScopedRepository` does not exist; composite FKs not in place** · GitHub token encryption, no-code-execution, consent-first sharing, immutable `audit_logs`, k-anonymity fairness — **NOT IMPLEMENTED** (planned).
+
+
 - **Multi-Tenant Defense in Depth:** Every tenant-owned query runs inside a SQLAlchemy session where `SET LOCAL app.current_tenant_id = '<uuid>'` activates PostgreSQL Row-Level Security (RLS) policies, backed by `TenantScopedRepository` filters and composite `(tenant_id, id)` foreign keys.
 - **Credential & Token Hygiene:**
   - Passwords hashed with Argon2id (`pwdlib` / `argon2-cffi`).
@@ -323,6 +377,15 @@ PlaceME enforces a strict boundary between **Deterministic Engines** and **AI/ML
 ---
 
 ## 10. Ordered Implementation Milestones
+
+> **Status of the teammate's milestones (M-labels) as of 2026-12-05** — retained as history; the plan of record is [PHASE_PLAN.md](PHASE_PLAN.md):
+>
+> | Milestone | Status | Note |
+> |---|---|---|
+> | M0 Repo & Infrastructure | **DONE** (local) | Compose healthy; CI workflows exist (remote results UNVERIFIED) |
+> | M1 Multi-Tenancy, Identity & RBAC | **PARTIAL** | Auth + tenancy done; **`audit_logs` foundation missing**; "isolation tests pass under RLS" gate met only via `SET LOCAL ROLE`, not the runtime path (KI-01) |
+> | M2 – M8 | **NOT IMPLEMENTED** | Redistributed across Phases 02–07 |
+
 
 Each milestone produces working, tested, migrated vertical slices verified before starting the next:
 

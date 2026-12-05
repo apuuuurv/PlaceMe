@@ -1,5 +1,39 @@
 # PlaceME — Development Guide, Docker Architecture & Team Workflow
 
+> ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
+> Sections 1–8 are the teammate's original guide, preserved. Several statements describe **intended** practice or files that **do not exist**; they are annotated inline with *Phase 00 note*. **§0 below is the verified, actual workflow.**
+
+## 0. Actual local workflow (verified)
+
+```bash
+cp .env.example .env                 # set strong POSTGRES_PASSWORD and a random JWT_SECRET (>= 32 chars); never commit .env
+docker compose up -d --build         # postgres, backend (uvicorn --reload), frontend (vite dev)
+docker compose exec -T backend uv run alembic upgrade head          # MANUAL — not run on container start
+docker compose exec -T backend uv run python -m app.scripts.seed_demo   # MANUAL, dev only; refuses APP_ENV=production
+docker compose ps                    # all three should be healthy
+```
+
+- Frontend `http://localhost:5173`, backend `http://localhost:8000` (`/docs`, `/health/ready`).
+- `docker compose down` is safe; **`docker compose down -v` deletes the Postgres volume**.
+- Backend source and frontend source are bind-mounted, so edits hot-reload; `.venv` and `node_modules` live in named volumes.
+- **Testing:** follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md). Do **not** run the live-DB pytest scenario against this dev database (KI-11).
+- **Known critical issue:** the app connects to Postgres as a superuser, so RLS is not enforced at runtime (KI-01) — see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+- Full project orientation: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). Agent rules: [`../CLAUDE.md`](../CLAUDE.md).
+
+**Discrepancies between the original guide below and the repository**
+
+| Original statement | Reality |
+|---|---|
+| `.env.example` includes `TOKEN_ENCRYPTION_KEY`, `GITHUB_*`, `JWT_SECRET=replace_with_…` | Actual `.env.example` has **no** encryption-key or GitHub variables (those are PLANNED, Phase 05) and adds `APP_NAME`, `VITE_PROXY_TARGET` |
+| Backend runs `alembic upgrade head` via entrypoint | Migrations are a manual step |
+| `backend/tests/unit/` and `backend/tests/integration/` | Tests are flat in `backend/tests/` |
+| `uv run mypy app` | mypy is not configured |
+| `ci-docker.yml`; CI runs `alembic check` and type checks | **Do not exist** (only `ci-backend.yml`, `ci-frontend.yml`) |
+| 3-person team, protected `main`, 1 required review, Conventional Commits, branch naming | **UNVERIFIED** — GitHub settings are not inspectable from the repo; all commits so far are by one author account and the history was squashed before push |
+| Workstream ownership (Engineers A/B/C) | Historical team proposal; not enforced by the repo |
+
+---
+
 > **Team Size:** 3 Developers  
 > **Container Stack:** Docker + Docker Compose  
 > **Package Managers:** `uv` (`uv.lock`) for Python 3.12 | `npm` (`package-lock.json`) for React/TypeScript  
@@ -8,6 +42,9 @@
 ---
 
 ## 1. Docker Compose Architecture
+
+> *Phase 00 note:* implemented as described (compose services `postgres`, `backend`, `frontend`; prod override and multi-stage targets exist but are **untested**). Migrations are not automatic.
+
 
 The local development stack mirrors production boundaries with three core services on an isolated bridge network (`placeme_net`):
 
@@ -34,6 +71,9 @@ flowchart LR
 ---
 
 ## 2. Environment Configuration (`.env.example` Specification)
+
+> *Phase 00 note:* the block below is the *original specification*; the real `.env.example` differs (see §0). Variable **names** actually used are listed in [PROJECT_CONTEXT.md §13](PROJECT_CONTEXT.md).
+
 
 Never commit `.env` or real secrets. A root `.env.example` template will document all required keys with safe local placeholders:
 
@@ -93,6 +133,9 @@ VITE_API_BASE_URL=/api/v1
 
 ## 4. GitHub Collaboration Workflow (3-Member Team)
 
+> *Phase 00 note:* process proposal — **UNVERIFIED** (see §0). Additionally, the repo now requires the phase workflow in [`../CLAUDE.md`](../CLAUDE.md) and [TEMPLATES/PHASE_COMPLETION_TEMPLATE.md](TEMPLATES/PHASE_COMPLETION_TEMPLATE.md). The PR checklist item "Tenant isolation (`tenant_id` + RLS test) verified" must be satisfied **as the runtime role** (EC-TST-2).
+
+
 ### Workstream Ownership (Modular Monolith Friendly)
 Splitting by **vertical domain slices** minimizes merge conflicts while keeping everyone full-stack or specialized:
 - **Engineer A (Platform, Trust & Hiring Core):** `identity`, `tenants`, `governance` (consents/audit), `drives`, `eligibility_rule_versions`, `recruiter`.
@@ -119,6 +162,9 @@ Splitting by **vertical domain slices** minimizes merge conflicts while keeping 
 
 ## 5. Testing & Quality Assurance Strategy
 
+> *Phase 00 note:* superseded by [TESTING_STRATEGY.md](TESTING_STRATEGY.md), which separates commands actually run from recommendations. The unit/integration directory split and mypy are **not implemented**.
+
+
 ### Backend Testing (`pytest` + `httpx.AsyncClient` + PostgreSQL 16)
 - **Unit Tests (`backend/tests/unit/`):**
   - Pure deterministic tests with zero DB/network dependencies: eligibility rule AST evaluator, skill-gap math, assessment scorer, evidence finite-state transitions, Fernet encryption/decryption roundtrip.
@@ -137,6 +183,9 @@ Splitting by **vertical domain slices** minimizes merge conflicts while keeping 
 
 ## 6. GitHub Actions CI/CD Workflows
 
+> *Phase 00 note:* only workflows 1 and 2 exist; `ci-docker.yml` is **NOT IMPLEMENTED**; `alembic check` and type checking are not run in CI.
+
+
 Three lean workflows in `.github/workflows/`:
 
 1. **`ci-backend.yml`** (triggers on PRs & pushes affecting `backend/**` or `.github/workflows/ci-backend.yml`):
@@ -154,6 +203,9 @@ Three lean workflows in `.github/workflows/`:
 ---
 
 ## 7. Quickstart Setup (Target Developer Experience Once M0 Is Implemented)
+
+> *Phase 00 note:* M0 is now implemented; use the verified workflow in §0 (the block below is the original target). `TOKEN_ENCRYPTION_KEY` does not exist.
+
 
 ```bash
 # 1. Clone repository
@@ -182,6 +234,9 @@ docker compose exec frontend npm test
 ---
 
 ## 8. Local Demo Accounts (Development Only)
+
+> *Phase 00 note:* accurate for `seed_demo.py` (verified). These are local-only credentials; the seed script runs as the DB superuser.
+
 
 For local testing after running Alembic migrations, seed the demonstration colleges (`northbridge-tech`, `southgate-univ`) and synthetic role accounts:
 

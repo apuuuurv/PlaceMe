@@ -1,8 +1,61 @@
 # PlaceME — Database Schema & Entity Relationship Plan
 
+> ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
+> This document combines the **real schema (§0)** with the original **planned design (§1–§5)**. Only **5 application tables** exist (plus `alembic_version`). Every table not listed in §0 is **PLANNED — NOT IMPLEMENTED**. The migrations in `backend/alembic/versions/` and the live database outrank this document ([ENGINEERING_CONTRACTS.md §1](ENGINEERING_CONTRACTS.md)).
+> **Unresolved critical finding (KI-01/KI-02):** RLS policies exist, but the application connects as a superuser with `BYPASSRLS`, so they are **not enforced at runtime**. Fix planned for Phase 01 ([ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md)).
+
 > **Database Engine:** PostgreSQL 16  
 > **ORM / Migration Tool:** SQLAlchemy 2.x + Alembic (strictly migration-driven; no `create_all()` at runtime)  
 > **Primary Keys:** `UUID` across all entities
+
+---
+
+## 0. Implemented schema (verified 2026-12-05 from migrations and the live database)
+
+Alembic head: **`0003_rls_app_role`**. Models: `identity/models.py`, `students/models.py`. Naming convention: `ix_/uq_/ck_/fk_/pk_` (`core/database.py`). All PKs are UUID (`gen_random_uuid()`); all timestamps `TIMESTAMPTZ`.
+
+| Migration | Content |
+|---|---|
+| `0001_initial_baseline` | Empty baseline |
+| `0002_identity_and_tenant_rls` | Creates the 5 tables below; enables + forces RLS and creates one policy each on `tenant_memberships` and `student_profiles` |
+| `0003_rls_app_role` | Creates role `placeme_app` (`NOLOGIN NOSUPERUSER`), `GRANT USAGE ON SCHEMA public`, `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES` (existing tables only) |
+
+| Table | Columns (actual) | Constraints / indexes | RLS |
+|---|---|---|---|
+| `tenants` | `id`, `slug` varchar(64), `name` varchar(200), `status` varchar(24) default `'active'`, `created_at`, `updated_at` | PK; unique index on `slug`. **No** `settings` column. `status` not constrained | No |
+| `users` | `id`, `email` varchar(320), `password_hash` text, `full_name` varchar(200), `is_active` bool default true, `created_at`, `updated_at` | PK; unique index on `email`. **No** `is_platform_admin` | No |
+| `tenant_memberships` | `id`, `tenant_id` (FK `tenants` RESTRICT), `user_id` (FK `users` CASCADE), `role` varchar(32), `status` varchar(24) default `'active'`, `created_at`, `updated_at` | `UNIQUE(tenant_id,user_id,role)`; `CHECK role IN ('student','tnp_admin','recruiter','assessor','university_admin')`; indexes on `tenant_id`, `user_id`. **No** `organization_id`; `status` unconstrained | **Yes** (enabled + forced) |
+| `refresh_sessions` | `id`, `user_id` (FK CASCADE), `active_tenant_id` (FK `tenants` SET NULL, nullable), `token_hash` varchar(128), `expires_at`, `revoked_at`, `created_at` | PK; `UNIQUE(token_hash)`; index on `user_id`. **No** `user_agent`/`ip_address` | No |
+| `student_profiles` | `id`, `tenant_id` (FK RESTRICT), `user_id` (FK CASCADE), `roll_number` varchar(64), `department` varchar(100), `graduation_year` int, `created_at`, `updated_at` | `UNIQUE(tenant_id,id)`, `UNIQUE(tenant_id,user_id)`, `UNIQUE(tenant_id,roll_number)`; indexes on `tenant_id`, `user_id`. **No** `degree_program`, `cgpa`, `active_backlogs`, `headline`, `target_role_ids`, `fairness_cohort_key`; no range check on `graduation_year` (only the API validates 2020–2035) | **Yes** (enabled + forced) |
+| `alembic_version` | Alembic bookkeeping | — | No |
+
+**RLS policies (actual)**
+
+- `tenant_memberships_isolation` (ALL): visible/writable when `tenant_id = NULLIF(current_setting('app.current_tenant_id', true),'')::uuid` **OR** `user_id = NULLIF(current_setting('app.current_user_id', true),'')::uuid`.
+- `student_profiles_tenant_isolation` (ALL): `tenant_id = NULLIF(current_setting('app.current_tenant_id', true),'')::uuid` for both `USING` and `WITH CHECK`.
+- Both policies apply to role `public` (all roles) but **superusers and `BYPASSRLS` roles are exempt** regardless of `FORCE`.
+- The app binds `app.current_user_id` and `app.current_tenant_id` per transaction via `set_config(..., true)` (`identity/repository.py:13-26`).
+
+**Database roles (live, 2026-12-05)**
+
+| Role | Superuser | BYPASSRLS | Can log in | Used by |
+|---|---|---|---|---|
+| `placeme` (value of `POSTGRES_USER`) | **yes** | **yes** | yes | **The application, Alembic and the seed script** |
+| `placeme_app` | no | no | **no** | Only tests, via `SET LOCAL ROLE` |
+
+`placeme_app` holds `SELECT/INSERT/UPDATE/DELETE` on all six existing tables (including `alembic_version`); no default privileges exist for future tables.
+
+**Verified behaviour (throwaway database, 2026-12-05):** as `placeme_app`, with no tenant context both RLS tables return 0 rows (fail-closed); with a tenant context only that tenant's rows are visible; context does not persist after the transaction. As the superuser login, all tenants' rows are visible regardless of context.
+
+**Not implemented vs. design principles (§1)**
+
+| Principle | Actual |
+|---|---|
+| Tenant-owned tables carry `tenant_id` | True for the two tenant-owned tables |
+| Composite `(tenant_id, id)` foreign keys | Only a `UNIQUE(tenant_id,id)` on `student_profiles`; no child tables use it yet |
+| RLS on tenant-owned tables | Policies yes; **runtime enforcement no** (KI-01) |
+| Explicit audited bypass role/function for platform ops | Not implemented |
+| Immutability of audit/evaluation tables | No such tables exist |
 
 ---
 
@@ -24,6 +77,9 @@
 ---
 
 ## 2. Entity Relationship Overview
+
+> **PLANNED design.** Only `TENANTS`, `USERS`, `TENANT_MEMBERSHIPS`, `REFRESH_SESSIONS` and `STUDENT_PROFILES` (with fewer columns, see §0) exist.
+
 
 ```mermaid
 erDiagram
@@ -74,7 +130,12 @@ erDiagram
 
 ## 3. Detailed Table Specifications
 
+> **PLANNED design** unless a table is listed in §0. Column lists below for `tenants`, `users`, `tenant_memberships`, `refresh_sessions` and `student_profiles` describe the *target*, not the current tables.
+
+
 ### Domain A: Multi-Tenancy & Identity (`identity`)
+> **Status: PARTIAL** — see §0 for actual columns. Planned roles here (`tenant_admin`, `verifier`) are not the implemented role set.
+
 
 #### `tenants` (Global)
 Represents an educational institution / campus workspace.
@@ -128,6 +189,8 @@ Tracks rotating refresh tokens bound to HttpOnly cookies for instant session rev
 ---
 
 ### Domain B: Student Profiles & GitHub Integration (`students`, `github_integration`)
+> **Status: PARTIAL** — `student_profiles` (reduced) exists; `github_connections`, `github_authorized_repos`, `integration_sync_jobs` are **NOT IMPLEMENTED** (Phase 05).
+
 
 #### `student_profiles` (Tenant-Owned)
 | Column | Type | Constraints | Notes |
@@ -194,6 +257,8 @@ Tracks non-blocking repository analysis jobs.
 ---
 
 ### Domain C: Skill Taxonomy & Evidence (`taxonomy`, `evidence`)
+> **Status: PLANNED — NOT IMPLEMENTED** (Phase 02). Competency-state vocabulary will follow [ADR-0007](decisions/ADR-0007-evidence-status-vs-competency-state.md), which keeps evidence review status separate from competency state.
+
 
 #### `skill_categories` (Catalog — Global or Tenant)
 | Column | Type | Constraints | Notes |
@@ -262,6 +327,8 @@ Aggregated verified competency state per student per skill. Updated deterministi
 ---
 
 ### Domain D: Job Roles, Skill-Gap, Assessments & Learning (`job_roles`, `skill_gap`, `assessments`)
+> **Status: PLANNED — NOT IMPLEMENTED** (Phase 03; assessments Phase 06).
+
 
 #### `job_roles` (Tenant-Owned)
 | Column | Type | Constraints | Notes |
@@ -346,6 +413,8 @@ Persisted deterministic gap analysis results for explainability and tracking pro
 ---
 
 ### Domain E: Placement Drives, Eligibility & Recruiter Search (`drives`, `recruiter`)
+> **Status: PLANNED — NOT IMPLEMENTED** (Phases 06–07).
+
 
 #### `organizations` (Global Partner Directory)
 | Column | Type | Constraints | Notes |
@@ -425,6 +494,8 @@ Persisted deterministic gap analysis results for explainability and tracking pro
 ---
 
 ### Domain F: Governance, Consent, Fairness & Reporting (`governance`, `analytics`)
+> **Status: PLANNED — NOT IMPLEMENTED.** `audit_logs` foundation proposed for Phase 01; consent/fairness/reports later.
+
 
 #### `consent_records` (Tenant-Owned)
 | Column | Type | Constraints | Notes |
@@ -461,6 +532,9 @@ Persisted deterministic gap analysis results for explainability and tracking pro
 
 ## 4. Deterministic State Machines
 
+> **PLANNED design.** The evidence lifecycle below is the teammate's proposal; competency states and transitions are to be defined by ADR before Phase 02 ([ADR-0007](decisions/ADR-0007-evidence-status-vs-competency-state.md)).
+
+
 ### Evidence Item Lifecycle
 ```text
 draft ──(student submit)──▶ submitted ──(verifier claim)──▶ under_review
@@ -477,6 +551,10 @@ draft ──(student submit)──▶ submitted ──(verifier claim)──▶ 
 ---
 
 ## 5. Indexing & Migration Strategy
+
+> **Status: guidance.** The migration rules are now binding via [ENGINEERING_CONTRACTS.md §8](ENGINEERING_CONTRACTS.md).
+> *Phase 00 note:* the migration filename planned below (`0001_initial_identity_rls.py`) was **not used**; the actual migrations are `0001_initial_baseline`, `0002_identity_and_tenant_rls`, `0003_rls_app_role` (§0). Migrations run in CI, but **not** automatically on container start-up — locally they are a manual step.
+
 
 - **Tenant Prefix Indexes:** All tenant-owned tables place `tenant_id` as the leading column of composite indexes (e.g., `ix_evidence_tenant_student (tenant_id, student_id, status)`, `ix_audit_tenant_created (tenant_id, created_at DESC)`).
 - **JSONB Indexes:** GIN indexes only on queried fields (`eligibility_evaluations.clause_results` if needed later; avoid speculative GIN indexes on every JSONB column).

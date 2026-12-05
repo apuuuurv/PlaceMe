@@ -1,8 +1,60 @@
-# PlaceME — Initial API Contract
+# PlaceME — API Contract
+
+> ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
+> This document is **mostly a planned design** inherited from the original blueprint. **Only the 13 operations in §0 are implemented.** Everything in §1–§3 is **PLANNED** unless §0 or a section note says otherwise. Where this document and the live `/openapi.json` differ, **the running code wins** ([ENGINEERING_CONTRACTS.md §1](ENGINEERING_CONTRACTS.md)).
+> Original title was "Initial API Contract"; its planned content is preserved below.
 
 > **Base URL:** `/api/v1`  
 > **Serialization:** JSON (`application/json`) with camelCase or snake_case? **Standardize on `snake_case`** in JSON payloads matching Pydantic schemas and PostgreSQL columns (OpenAPI schema serves as single source of truth).  
 > **Specification Standard:** Auto-generated OpenAPI 3.1 from FastAPI (`/openapi.json`, disabled or gated in production if required).
+
+---
+
+## 0. Implemented API (verified 2026-12-05 against live `/openapi.json` and source)
+
+Base path `/api/v1` (health endpoints are unprefixed). Errors are RFC 7807 `application/problem+json` with `type: "about:blank"`, `title`, `status`, `detail`, `instance`, `error_code`, `request_id` (a UUID, not the `req_…` form shown in §1), plus `errors[]` on 422. Every response carries `X-Request-ID`.
+
+**Cookie auth:** `placeme_access` (JWT, HttpOnly), `placeme_refresh` (opaque, HttpOnly, path `/api/v1/auth`), `placeme_csrf` (readable). All **authenticated** mutating requests (POST/PUT/PATCH/DELETE) must send `X-CSRF-Token` equal to the `placeme_csrf` cookie (checked inside `get_current_auth`). `login`, `register` and `refresh` do not require CSRF.
+**Tenant context:** optional `X-Tenant-ID` header; otherwise the session's active tenant. Membership is verified against the database on every tenant-scoped request.
+
+| Method | Path | Auth / roles | Request | Success response | Errors (`error_code`) | Source |
+|---|---|---|---|---|---|---|
+| GET | `/health/live` | Public | — | `200 {status, service, environment}` | — | `app/api/health.py` |
+| GET | `/health/ready` | Public | — | `200 {status:"ready", service, environment, checks:{database:"ok"}}` | `503` same shape with `status:"not_ready"`, `checks.database:"unavailable"` | `app/api/health.py` |
+| GET | `/api/v1/tenants` | **Public** (lists all active colleges) | — | `200 [{id, slug, name}]` | — | `identity/router.py:168` |
+| POST | `/api/v1/auth/register` | Public; **creates a student membership + profile in the named tenant** (KI-03) | `{email, password, full_name, tenant_slug, roll_number?, department?="Computer Science", graduation_year?=2027}`; password 8–128 chars with upper, lower, digit | `201 AuthSessionOut` + cookies | `404 TENANT_NOT_FOUND`, `409 AUTH_EMAIL_EXISTS`, `422 VALIDATION_ERROR` | `identity/router.py:32`, `service.py:119` |
+| POST | `/api/v1/auth/login` | Public | `{email, password, tenant_slug?}` | `200 AuthSessionOut` + cookies | `401 AUTH_INVALID_CREDENTIALS`, `403 AUTH_ACCOUNT_DISABLED`, `403 AUTH_NO_MEMBERSHIP`, `403 AUTH_TENANT_FORBIDDEN` | `service.py:192` |
+| POST | `/api/v1/auth/refresh` | Refresh cookie | — | `200 AuthSessionOut` + rotated cookies | `401 AUTH_UNAUTHENTICATED`, `401 AUTH_SESSION_EXPIRED` | `service.py:252` |
+| POST | `/api/v1/auth/logout` | Authenticated + CSRF | — | `204` (cookies cleared, session revoked) | `401 …`, `403 AUTH_CSRF_INVALID` | `service.py:305` |
+| GET | `/api/v1/auth/me` | Authenticated | — | `200 AuthSessionOut` | `401 AUTH_UNAUTHENTICATED`, `401 AUTH_SESSION_EXPIRED` | `identity/router.py:113` |
+| POST | `/api/v1/auth/switch-tenant` | Authenticated + CSRF | `{tenant_id}` | `200 AuthSessionOut` + new cookies (old session revoked) | `403 AUTH_TENANT_FORBIDDEN`, `403 AUTH_CSRF_INVALID` | `service.py:326` |
+| GET | `/api/v1/students/me` | `student` | — | `200 StudentProfileOut` | `404 STUDENT_NOT_FOUND`, `403 AUTH_FORBIDDEN`, `403 AUTH_TENANT_FORBIDDEN`, `400 TENANT_CONTEXT_REQUIRED` | `students/router.py:17` |
+| GET | `/api/v1/students` | `tnp_admin`, `university_admin`, `assessor`, `recruiter` | — | `200 [StudentProfileOut]` (**unpaginated**) | `403 AUTH_FORBIDDEN` | `students/router.py:25` |
+| POST | `/api/v1/students` | `tnp_admin`, `university_admin` | `{user_id, roll_number, department, graduation_year}` | `201 StudentProfileOut` | `409 STUDENT_PROFILE_EXISTS`; **unhandled → 500** for unknown `user_id` or duplicate `roll_number` (KI-05) | `students/router.py:40` |
+| GET | `/api/v1/students/{student_id}` | all five roles; `student` limited to own profile | — | `200 StudentProfileOut` | `404 STUDENT_NOT_FOUND`, `403 AUTH_FORBIDDEN` | `students/router.py:49` |
+
+**Schemas**
+- `AuthSessionOut` = `{user:{id,email,full_name,is_active}, active_tenant_id|null, active_role|null, memberships:[{tenant_id,tenant_slug,tenant_name,role,status}]}` (`identity/schemas.py`).
+- `StudentProfileOut` = `{id, tenant_id, user_id, roll_number, department, graduation_year}` (`students/schemas.py`).
+- `role` ∈ `student | tnp_admin | recruiter | assessor | university_admin`.
+
+**Other error codes in use:** `AUTH_CSRF_INVALID` (403), `AUTH_FORBIDDEN` (403), `INVALID_TENANT_HEADER` (400), `HTTP_<status>` (framework errors), `INTERNAL_SERVER_ERROR` (500).
+
+### Differences between this contract's planned design and the implementation
+
+| Planned (§1–§3) | Actual |
+|---|---|
+| Roles `platform_admin`, `tenant_admin`, `verifier` | Not in code. Code has `tnp_admin`, `university_admin`, `assessor` (+ `student`, `recruiter`) |
+| `user.is_platform_admin` in login response | Not present |
+| Disabled account → `423 ACCOUNT_DISABLED` | `403 AUTH_ACCOUNT_DISABLED` |
+| `/health/ready` → `{status, database}` | `{status, service, environment, checks:{database}}` |
+| `/auth/refresh` → `{active_tenant_id, active_role}` | Full `AuthSessionOut` |
+| `GET /tenants` platform-admin only, paginated; `POST /tenants`, members endpoints | `GET /tenants` is **public** and unpaginated; no tenant/member management endpoints |
+| `POST /auth/register` not listed | Implemented (student self-registration) |
+| `PUT /students/me`, `PATCH …/academic-record`, CGPA/backlogs/headline fields | Not implemented; profile has only roll number, department, graduation year |
+| Pagination envelope `{items,total,limit,offset}` | Not used anywhere |
+| Error `type` as URL, `request_id` as `req_…` | `about:blank`, plain UUID |
+| Audit log, consent, GitHub, evidence, skills, job roles, gaps, learning, assessments, drives, recruiter, analytics, reports | **NOT IMPLEMENTED** (§3.5–§3.11) |
 
 ---
 
@@ -45,6 +97,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 
 ## 2. Role-Based Access Control (RBAC) Matrix
 
+> **Status: PLANNED design with non-code role names.** The implemented roles are `student`, `tnp_admin`, `recruiter`, `assessor`, `university_admin`; the table below uses the blueprint's names (`platform_admin`, `tenant_admin`, `verifier`). The mapping is **undecided** (see [DECISIONS.md](DECISIONS.md) open questions).
+
 | Role | Scope | Capabilities |
 |---|---|---|
 | `platform_admin` | Platform | Create/manage `tenants`, canonical `skills`, `organizations`. No silent bypass of student privacy. |
@@ -58,12 +112,16 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 ## 3. Endpoint Specifications
 
 ### 3.1 Health & Observability
+> **Status: DONE** (see §0 for the actual response shape — it differs from the table below).
+
 | Method | Path | Auth | Purpose & Response |
 |---|---|---|---|
 | `GET` | `/health/live` | Public | `200 {"status": "ok"}` — process liveness. |
 | `GET` | `/health/ready` | Public | `200 {"status": "ready", "database": "ok"}` or `503` — verifies PostgreSQL connectivity. |
 
 ### 3.2 Authentication & Tenant Context (`identity`)
+> **Status: PARTIAL.** `login`, `refresh`, `logout`, `me`, `switch-tenant` are implemented (with the differences listed in §0); `register` exists but is not described here.
+
 | Method | Path | Auth | Request / Response Contract |
 |---|---|---|---|
 | `POST` | `/api/v1/auth/login` | Public | Req: `{email, password, tenant_slug?}`<br>Res `200`: `{user: {id, email, full_name, is_platform_admin}, active_tenant_id, active_role, memberships: [...]}` + sets HttpOnly cookies.<br>Errors: `401 AUTH_INVALID_CREDENTIALS`, `423 ACCOUNT_DISABLED`. |
@@ -73,6 +131,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `POST` | `/api/v1/auth/switch-tenant` | Authenticated | Req: `{tenant_id}` -> verifies membership, re-issues `placeme_access` scoped to new tenant. `200`. |
 
 ### 3.3 Tenants & Memberships (`identity`)
+> **Status: NOT IMPLEMENTED** as designed below. Only a public `GET /api/v1/tenants` exists (§0).
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `POST` | `/api/v1/tenants` | `platform_admin` | Req: `{slug, name, settings?}` -> `201 TenantOut`. |
@@ -81,6 +141,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `GET` | `/api/v1/tenants/{tenant_id}/members` | `tenant_admin` | Filterable by `role`, `status`. |
 
 ### 3.4 Student Profiles (`students`)
+> **Status: PARTIAL.** Implemented: `GET /students/me`, `GET /students/{id}`, plus `GET /students` and `POST /students` (not listed below). `PUT /students/me` and `PATCH …/academic-record` are **PLANNED**.
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `GET` | `/api/v1/students/me` | `student` | `200 StudentProfileOut` (academic info, CGPA, active backlogs, completeness). |
@@ -89,6 +151,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `PATCH` | `/api/v1/students/{student_id}/academic-record` | `tenant_admin` | Req: `{cgpa, active_backlogs, department, graduation_year}` -> `200` + audit log entry. |
 
 ### 3.5 GitHub Integration (`github_integration`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Deferred to Phase 05.
+
 > **Security Rule:** No endpoint ever returns `encrypted_access_token` or raw GitHub OAuth credentials.
 
 | Method | Path | Role | Contract |
@@ -103,6 +167,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `DELETE` | `/api/v1/integrations/github/connection` | `student` | Revokes GitHub token, clears `encrypted_access_token`, sets `status='revoked'`, logs audit event. `204`. |
 
 ### 3.6 Skill Taxonomy & Evidence Verification (`taxonomy`, `evidence`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Phase 02. Note: competency state names will follow [ADR-0007](decisions/ADR-0007-evidence-status-vs-competency-state.md).
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `GET` | `/api/v1/skills` | Any authenticated | Query: `?search=&category_id=&limit=&offset=` -> canonical + tenant skills. |
@@ -114,6 +180,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `POST` | `/api/v1/evidence/{evidence_id}/review` | `verifier`, `tenant_admin` | Req: `{decision: "verify" | "reject" | "revoke", rationale, verified_claims?: [{skill_id, verified_level}]}` -> deterministic transition + recalculates `student_skill_profiles` + writes `audit_logs`. `200`. |
 
 ### 3.7 Job Roles, Skill-Gap Analysis & Learning Paths (`job_roles`, `skill_gap`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Phase 03.
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `POST` | `/api/v1/job-roles` | `tenant_admin`, `recruiter` | Req: `{title, level, description?, required_skills: [{skill_id, required_level, weight, is_mandatory}]}` -> `201`. |
@@ -125,6 +193,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `PATCH` | `/api/v1/learning-paths/{path_id}/items/{item_id}` | `student` | Req: `{status: "pending" | "in_progress" | "completed"}` -> `200`. |
 
 ### 3.8 Assessments (`assessments`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Phase 06.
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `POST` | `/api/v1/assessments` | `tenant_admin`, `verifier` | Creates assessment + questions (`201`). |
@@ -133,6 +203,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `POST` | `/api/v1/assessments/attempts/{attempt_id}/submit` | `student` | Req: `{answers: {question_id: [option_ids]}}` -> deterministic score, enforces deadline, updates `student_skill_profiles` if passed. `200`. |
 
 ### 3.9 Placement Drives, Versioned Rules & Applications (`drives`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Phase 06.
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `POST` | `/api/v1/drives` | `tenant_admin` | Req: `{organization_id, job_role_id?, title, description?, application_deadline?, blind_screening_enabled}` -> `201` (`draft`). |
@@ -144,6 +216,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `POST` | `/api/v1/drives/{drive_id}/evaluate-batch` | `tenant_admin` | Re-evaluates applicants under the active `rule_version_id` and records immutable `eligibility_evaluations`. |
 
 ### 3.10 Recruiter Discovery & Shortlists (`recruiter`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Phase 07.
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `GET` | `/api/v1/recruiter/candidates` | `recruiter` | Query: `?drive_id=&skill_ids=&min_level=&eligible_only=true` -> returns **only** students with active `consent_records` (`recruiter_discovery` or `drive_application` for that drive). Respects `blind_screening_enabled`. |
@@ -151,6 +225,8 @@ Every response returns `X-Request-ID`. Errors use `application/problem+json`:
 | `GET` | `/api/v1/recruiter/shortlists` | `recruiter` | Lists recruiter's shortlisted candidates in current tenant. |
 
 ### 3.11 Governance, Fairness & Analytics (`governance`, `analytics`)
+> **Status: PLANNED — NOT IMPLEMENTED.** Audit-log foundation proposed for Phase 01; the rest Phase 07.
+
 | Method | Path | Role | Contract |
 |---|---|---|---|
 | `GET` | `/api/v1/consents/me` | `student` | Lists active and historical consent records. |
