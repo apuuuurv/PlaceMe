@@ -96,6 +96,7 @@ docker compose down -v
 
 ## Documentation
 
+- [Project History & Implementation Log](docs/PROJECT_HISTORY.md)
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Database Schema & ER Plan](docs/DATABASE_SCHEMA.md)
 - [API Contract](docs/API_CONTRACT.md)
