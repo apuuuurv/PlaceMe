@@ -36,6 +36,7 @@ jobs:
 
     env:
       DATABASE_URL: postgresql+asyncpg://placeme_test:placeme_ci_password@localhost:5432/placeme_test
+      JWT_SECRET: ci_test_only_jwt_secret_minimum_32_characters
       APP_ENV: test
       RUN_LIVE_DB_TESTS: "1"
 
