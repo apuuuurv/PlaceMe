@@ -4,13 +4,14 @@ import { useBackendStatus } from "@/components/BackendStatusBadge";
 import { AppShell } from "@/components/layout/AppShell";
 import {
   AuthProvider,
-  getRoleDashboardPath,
+  getLandingPath,
   useAuth,
 } from "@/features/auth/AuthContext";
 import { ProtectedRoute } from "@/features/auth/ProtectedRoute";
 import { LoginPage } from "@/pages/LoginPage";
 import { RegisterPage } from "@/pages/RegisterPage";
 import { RoleDashboardPage } from "@/pages/RoleDashboardPage";
+import { SelectRolePage } from "@/pages/SelectRolePage";
 import { SystemStatusPage } from "@/pages/SystemStatusPage";
 import { UnauthorizedPage } from "@/pages/UnauthorizedPage";
 
@@ -24,7 +25,7 @@ function HomeRedirect() {
     );
   }
   if (status === "authenticated" && session) {
-    return <Navigate to={getRoleDashboardPath(session.active_role)} replace />;
+    return <Navigate to={getLandingPath(session)} replace />;
   }
   return <Navigate to="/login" replace />;
 }
@@ -106,6 +107,7 @@ export function AppRoutes() {
             </ProtectedRoute>
           }
         />
+        <Route path="/select-role" element={<SelectRolePage />} />
         <Route
           path="/status"
           element={

@@ -11,27 +11,28 @@
 
 ---
 
-## 0. Actual architecture (verified 2026-12-05)
+## 0. Actual architecture (verified 2026-12-06, Phase 01 remediation)
 
 ```mermaid
 flowchart LR
-    Browser["React SPA (Vite dev :5173)"] -->|"/api, /health proxy"| API["FastAPI :8000"]
-    API -->|"SQLAlchemy async + asyncpg"| DB[("PostgreSQL 16 :5432")]
+    Browser["React SPA (Vite dev 127.0.0.1:5173)"] -->|"/api, /health proxy"| API["FastAPI 127.0.0.1:8000"]
+    API -->|"asyncpg as placeme_app (no superuser, no BYPASSRLS)"| DB[("PostgreSQL 16 127.0.0.1:5432")]
+    Tools["one-shot migrate service: Alembic / seed"] -->|"placeme_migrator → SET ROLE placeme_owner"| DB
 ```
 
 | Aspect | Actual |
 |---|---|
 | Style | Modular monolith, one FastAPI process (`backend/app/main.py:create_app`) |
-| Modules implemented | `identity` (auth, sessions, tenants, memberships), `students` (minimal profile API). Layering: `router → service → repository → models` + `schemas`, `dependencies` (identity) |
-| Cross-cutting | `core/config.py` (pydantic-settings), `core/database.py` (async engine, pool, health), `core/security.py` (Argon2id, JWT, opaque tokens), `core/exceptions.py` (RFC 7807), `core/logging.py` (JSON + request id), `shared/base_model.py` (UUID/timestamp/tenant mixins) |
-| Not implemented | `github_integration`, `taxonomy`, `evidence`, `job_roles`, `skill_gap`, `assessments`, `drives`, `recruiter`, `governance`, `analytics`; adapters/protocols (`ai_protocols`, `JDParserAdapter`, `GitHubProvider`, `TenantScopedRepository`); background tasks; queue; cache |
-| Frontend | React 18 SPA, React Router 7, auth context + `ProtectedRoute`, `apiRequest` wrapper (cookies + CSRF header). Routes: `/`, `/login`, `/register`, `/unauthorized`, `/status`, `/student`, `/tnp`, `/recruiter`, `/assessor`, `/university-admin` (workspace pages are **placeholders**) |
-| Auth transport | HttpOnly cookies + double-submit CSRF ([ADR-0003](decisions/ADR-0003-cookie-session-authentication.md)) |
-| Tenant resolution | DB-verified membership per request ([ADR-0004](decisions/ADR-0004-membership-based-tenant-resolution.md)) |
-| Tenant isolation | Application-level `WHERE tenant_id` **plus** RLS policies on 2 tables — **RLS not runtime-enforced** because the app uses a superuser (KI-01; [ADR-0005](decisions/ADR-0005-postgresql-rls-tenant-isolation.md), [ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md)) |
+| Modules implemented | `identity` (auth, sessions, tenants, memberships, active-role resolution), `students` (minimal profile API), `audit` (append-only event writer). Layering: `router → service → repository → models` + `schemas`, `dependencies` |
+| Cross-cutting | `core/config.py` (API-only requirements checked by `validate_for_api`; published placeholders refused), `core/database.py` (runtime engine, owner engine for tooling, **privileged-role connection guard**, **pool check-in reset of RLS context**, owner `SET ROLE` committed so it survives rollbacks, `hide_parameters=True`), `core/rate_limit.py` (in-process login limiter), `core/security.py`, `core/exceptions.py` (RFC 7807 + extension members + headers), `core/logging.py` (JSON logs, structured security events, validated request IDs), `shared/base_model.py` |
+| Database roles | owner / migrator / runtime separation ([ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md)); provisioning via `scripts/db/provision_roles.sh`. **Credential placement:** API container = runtime `DATABASE_URL` only; `migrate` tools service = `MIGRATION_DATABASE_URL` only; `postgres` = `POSTGRES_DB/USER/PASSWORD` only; no container uses `env_file` |
+| Tenant isolation | Application-level `WHERE tenant_id` **plus runtime-enforced RLS**; every table classified ([ADR-0011](decisions/ADR-0011-table-classification-and-preauth-lookups.md)); membership verified under user context before tenant context is bound. RLS is a safeguard against unscoped queries, **not** against arbitrary SQL run as `placeme_app` (KI-24) |
+| Roles | Multiple roles per user per college; explicit, DB-verified active role ([ADR-0012](decisions/ADR-0012-multi-role-active-role.md)) |
+| Auditability | `audit_logs` foundation ([ADR-0014](decisions/ADR-0014-audit-log-foundation.md)), append-only against the runtime role (not immutable against owner/superuser); rejected anonymous registrations and throttled logins go to the application log instead; no query API yet |
+| Not implemented | `github_integration`, `taxonomy`, `evidence`, `job_roles`, `skill_gap`, `assessments`, `drives`, `recruiter`, `governance` (consent), `analytics`; adapters/protocols (`ai_protocols`, `JDParserAdapter`, `GitHubProvider`, `TenantScopedRepository`); background tasks; queue; cache |
+| Frontend | React 18 SPA, React Router 7, auth context + `ProtectedRoute`, `apiRequest` (cookies, CSRF header, one refresh-and-retry on 401). Routes: `/`, `/login`, `/register` (disabled notice by default), `/unauthorized`, `/select-role`, `/status`, `/student`, `/tnp`, `/recruiter`, `/assessor`, `/university-admin` (workspaces are **placeholders**) |
 | Intelligence | None. No AI/ML/agent code |
-| Infrastructure | Docker Compose (postgres, backend, frontend); prod override and `nginx.conf` exist but are untested; 2 CI workflows |
-| Roles in code | `student`, `tnp_admin`, `recruiter`, `assessor`, `university_admin` |
+| Infrastructure | Docker Compose (postgres, backend, frontend + `migrate` under the `tools` profile); every service receives only explicit env vars; host ports bound to `127.0.0.1` in dev; prod override keeps the separation (untested end to end); 2 CI workflows |
 
 Details: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [API_CONTRACT.md §0](API_CONTRACT.md), [DATABASE_SCHEMA.md §0](DATABASE_SCHEMA.md).
 
@@ -52,7 +53,7 @@ The system is anchored on four core pillars:
 
 ## 2. Architectural Principles & Modular Monolith Design
 
-> **Status: PARTIAL.** Layering, UUID PKs, Alembic-only schema creation and explicit tenant context are followed. Service-interface-only cross-module access is **not enforced by tooling**. `app.current_tenant_id` is bound per transaction, but PostgreSQL does not enforce it for the superuser runtime role (KI-01). "Frontend handles presentation only" holds today because no business logic exists.
+> **Status: PARTIAL.** Layering, UUID PKs, Alembic-only schema creation and explicit tenant context are followed. Service-interface-only cross-module access is **not enforced by tooling**. `app.current_tenant_id` is bound per transaction and, since Phase 01, enforced by PostgreSQL for the non-superuser runtime role. "Frontend handles presentation only" holds today because no business logic exists.
 
 
 PlaceME uses a **strictly bounded modular monolith** on the backend and a **feature-sliced SPA** on the frontend:
@@ -175,7 +176,7 @@ PlaceMe/
 ├── .github/
 │   ├── workflows/
 │   │   ├── ci-backend.yml          # Ruff, mypy/typecheck, pytest with PostgreSQL 16 service
-│   │   ├── ci-frontend.yml         # ESLint, tsc --noEmit, Vitest, Vite production build
+│   │   ├── ci-frontend.yml         # ESLint, typecheck (tsc -b), Vitest, Vite production build
 │   │   └── ci-docker.yml           # Compose build & migration smoke check
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── docs/
@@ -216,7 +217,7 @@ PlaceMe/
 │   │       ├── assessments/        # Assessments, question bank, deterministic scoring
 │   │       ├── drives/             # Organizations, placement drives, versioned eligibility rules, applications
 │   │       ├── recruiter/          # Consent-gated candidate search & shortlists
-│   │       ├── governance/         # Consent records, immutable audit logs
+│   │       ├── governance/         # Consent records, audit log access (append-only; external anchoring planned)
 │   │       └── analytics/          # Admin dashboards, fairness metrics, report generation
 │   └── tests/
 │       ├── conftest.py             # Ephemeral Postgres fixtures, tenant/user factories, AsyncClient
@@ -361,7 +362,7 @@ PlaceME enforces a strict boundary between **Deterministic Engines** and **AI/ML
 
 ## 9. Security, Privacy & Governance Considerations
 
-> **Status: PARTIAL — read each bullet against reality:** Argon2id ✔ implemented · HttpOnly cookies, no `localStorage` ✔ implemented · **"Multi-Tenant Defense in Depth … RLS … backed by `TenantScopedRepository`" — RLS NOT runtime-enforced (KI-01); `TenantScopedRepository` does not exist; composite FKs not in place** · GitHub token encryption, no-code-execution, consent-first sharing, immutable `audit_logs`, k-anonymity fairness — **NOT IMPLEMENTED** (planned).
+> **Status: PARTIAL — read each bullet against reality:** Argon2id ✔ implemented · HttpOnly cookies, no `localStorage` ✔ implemented · "Multi-Tenant Defense in Depth … RLS" ✔ runtime-enforced since Phase 01 (`TenantScopedRepository` does not exist; composite FKs not yet needed) · append-only `audit_logs` ✔ foundation since Phase 01 (append-only against the runtime role; **not** immutable against `placeme_owner`/superuser — WORM/anchoring deferred) · GitHub token encryption, no-code-execution, consent-first sharing, k-anonymity fairness — **NOT IMPLEMENTED** (planned).
 
 
 - **Multi-Tenant Defense in Depth:** Every tenant-owned query runs inside a SQLAlchemy session where `SET LOCAL app.current_tenant_id = '<uuid>'` activates PostgreSQL Row-Level Security (RLS) policies, backed by `TenantScopedRepository` filters and composite `(tenant_id, id)` foreign keys.
@@ -383,7 +384,7 @@ PlaceME enforces a strict boundary between **Deterministic Engines** and **AI/ML
 > | Milestone | Status | Note |
 > |---|---|---|
 > | M0 Repo & Infrastructure | **DONE** (local) | Compose healthy; CI workflows exist (remote results UNVERIFIED) |
-> | M1 Multi-Tenancy, Identity & RBAC | **PARTIAL** | Auth + tenancy done; **`audit_logs` foundation missing**; "isolation tests pass under RLS" gate met only via `SET LOCAL ROLE`, not the runtime path (KI-01) |
+> | M1 Multi-Tenancy, Identity & RBAC | **DONE (Phase 01)** | Runtime-enforced RLS, role separation, multi-role RBAC and `audit_logs` foundation delivered in Phase 01 (was PARTIAL at Phase 00) |
 > | M2 – M8 | **NOT IMPLEMENTED** | Redistributed across Phases 02–07 |
 
 

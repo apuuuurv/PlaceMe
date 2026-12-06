@@ -12,10 +12,22 @@ services:
     environment:
       APP_ENV: production
 
+  # Production keeps the separation: only `migrate` receives MIGRATION_DATABASE_URL.
+  #   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools \
+  #     run --rm migrate
+  migrate:
+    build:
+      target: prod
+    volumes: !reset []
+    environment:
+      APP_ENV: production
+      DEMO_SEED_PASSWORD: ""
+
   frontend:
     build:
       target: prod
-    ports:
+    # Production web entry point (public by design); replaces the dev loopback binding.
+    ports: !override
       - "80:80"
     volumes: !reset []
     healthcheck:

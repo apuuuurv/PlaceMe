@@ -1,7 +1,7 @@
 # PlaceME — Phase Plan
 
 > ## ⚠ WORKING PLAN — NOT APPROVED, NOT IMPLEMENTED
-> This is an **editable proposal** created in Phase 00 (2026-12-05). **Only Phase 00 has been performed.** No later phase is approved or started. Scope, order and acceptance criteria will be revisited at the start of each phase and recorded in an ADR / [PROJECT_HISTORY.md](PROJECT_HISTORY.md) when changed. Nothing here may be cited as a capability of the product.
+> This is an **editable proposal** created in Phase 00 (2026-12-05). **Phase 00 is committed; Phase 01 was approved and implemented, its security remediation is complete (second independent review: approvable with required fixes — fixes done), and it is committed on `mehul` as a hackathon demo candidate.** No later phase is approved or started. Scope, order and acceptance criteria will be revisited at the start of each phase and recorded in an ADR / [PROJECT_HISTORY.md](PROJECT_HISTORY.md) when changed. Nothing here may be cited as a capability of the product.
 
 ## Naming and legacy labels
 
@@ -24,8 +24,8 @@ Earlier documents use two other labelling schemes. They are **kept for history**
 
 | Phase | Title | Status |
 |---|---|---|
-| 00 | Project governance & documentation | **Done in working tree — awaiting human review** |
-| 01 | Foundation & security hardening | PLANNED (not approved) |
+| 00 | Project governance & documentation | **DONE** — commit `af04625`, pushed to `origin/mehul` |
+| 01 | Foundation & security hardening | **Remediation complete** — committed on `mehul` (demo candidate; not merged into `main`) ([report](PHASES/PHASE_01_FOUNDATION.md), [remediation](PHASES/PHASE_01_REMEDIATION.md)) |
 | 02 | Student profile, competency & evidence management | PLANNED |
 | 03 | Deterministic role intelligence, gap analysis & learning paths | PLANNED |
 | 04 | End-to-end Demo Zero integration & validation | PLANNED |
@@ -46,6 +46,10 @@ Earlier documents use two other labelling schemes. They are **kept for history**
 - **Record:** [PHASES/PHASE_00_BASELINE.md](PHASES/PHASE_00_BASELINE.md).
 
 ## Phase 01 — Foundation & security hardening
+
+> **Outcome (2026-12-05):** delivered items 1–6, 8 and 9 below, plus a frontend role picker; item 7 delivered only partially (timing equalisation); item 10 partially (app containers no longer receive the whole `.env`). Deferred: rate limiting, security headers, refresh-reuse detection, password reset, email verification, build-context `.dockerignore`, `vite` direct dependency, onboarding/invitations. Approved registration policy = **disabled by default** (ADR-0013); approved role model = **multiple roles per tenant with explicit active role** (ADR-0012). Git workflow: single long-lived branch `mehul`, one commit per phase. Full record: [PHASES/PHASE_01_FOUNDATION.md](PHASES/PHASE_01_FOUNDATION.md).
+
+> **Remediation (2026-12-06):** after an independent adversarial review, the Phase 01 scope was completed with: rotated admin password and `JWT_SECRET`, loopback-only ports, per-service environments, migrator credential moved to a one-shot `migrate` service, migration `0005` (effective function default ACL; student-only runtime membership inserts), pool check-in reset of RLS context, owner-engine role persistence, registration rejections logged instead of audited, request-ID validation, an in-process login limiter (item 7 now partial: no security headers, no distributed limiter) and stricter tests. Corrected claims: RLS does not defend against arbitrary SQL as the runtime role; audit logs are append-only against the runtime role, not immutable. Record: [PHASES/PHASE_01_REMEDIATION.md](PHASES/PHASE_01_REMEDIATION.md). Phase 02 is **not** started.
 
 - **Objective:** Make the existing foundation trustworthy before building on it.
 - **Candidate scope** (to be confirmed at kickoff):
@@ -74,7 +78,7 @@ Earlier documents use two other labelling schemes. They are **kept for history**
 
 - **Objective:** Model what a student can *prove*.
 - **Scope:** Richer `student_profiles`; skill taxonomy (seeded, deterministic); `evidence_items` with review status; competency records with states **Claimed / Observed / Evidence-linked / Verified / Expired**; assessor review queue (minimal); student evidence UI; audit events for review decisions.
-- **Dependencies:** Phase 01 (runtime role, audit log, role model); ADR-0007 state definitions.
+- **Dependencies:** Phase 01 (runtime role, audit log, role model — delivered); ADR-0007 state-transition ADR; decision on a tenant-scoped member directory (staff currently cannot read other users' names); an onboarding path for real students (KI-22) before any non-demo use.
 - **Acceptance criteria:** evidence review status and competency state are separate columns/types; no path makes a skill `Verified` without reviewed evidence; evidence expiry moves competency to `Expired`; tenant-isolation tests (runtime role) for every new table; state-machine unit tests; API + schema docs updated.
 - **Deferred:** GitHub ingestion, automated verification, assessments.
 

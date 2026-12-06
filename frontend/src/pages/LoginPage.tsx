@@ -10,12 +10,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { getRoleDashboardPath, useAuth } from "@/features/auth/AuthContext";
+import { getLandingPath, useAuth } from "@/features/auth/AuthContext";
 import {
   ApiError,
   fetchTenants,
   type TenantSummary,
 } from "@/lib/api-client";
+import { SELF_REGISTRATION_ENABLED } from "@/lib/config";
 
 export function LoginPage() {
   const { status, session, login } = useAuth();
@@ -36,7 +37,7 @@ export function LoginPage() {
 
   if (status === "authenticated" && session) {
     return (
-      <Navigate to={getRoleDashboardPath(session.active_role)} replace />
+      <Navigate to={getLandingPath(session)} replace />
     );
   }
 
@@ -50,7 +51,7 @@ export function LoginPage() {
         password,
         ...(tenantSlug ? { tenant_slug: tenantSlug } : {}),
       });
-      navigate(getRoleDashboardPath(nextSession.active_role), {
+      navigate(getLandingPath(nextSession), {
         replace: true,
       });
     } catch (err) {
@@ -134,7 +135,7 @@ export function LoginPage() {
                 >
                   <option value="">Default college membership</option>
                   {tenants.map((t) => (
-                    <option key={t.id} value={t.slug}>
+                    <option key={t.slug} value={t.slug}>
                       {t.name}
                     </option>
                   ))}
@@ -147,15 +148,22 @@ export function LoginPage() {
             </Button>
           </form>
 
-          <p className="mt-4 text-center text-sm text-muted-foreground">
-            New student?{" "}
-            <Link
-              to="/register"
-              className="font-medium text-primary underline-offset-4 hover:underline"
-            >
-              Register account
-            </Link>
-          </p>
+          {SELF_REGISTRATION_ENABLED ? (
+            <p className="mt-4 text-center text-sm text-muted-foreground">
+              New student?{" "}
+              <Link
+                to="/register"
+                className="font-medium text-primary underline-offset-4 hover:underline"
+              >
+                Register account
+              </Link>
+            </p>
+          ) : (
+            <p className="mt-4 text-center text-sm text-muted-foreground">
+              Accounts are issued by your college&apos;s Training &amp; Placement
+              office.
+            </p>
+          )}
         </CardContent>
       </Card>
     </div>

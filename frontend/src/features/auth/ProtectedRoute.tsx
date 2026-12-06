@@ -27,11 +27,13 @@ export function ProtectedRoute({
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
-  if (
-    allowedRoles &&
-    (!session.active_role || !allowedRoles.includes(session.active_role))
-  ) {
-    return <Navigate to="/unauthorized" replace />;
+  if (allowedRoles) {
+    if (session.role_selection_required && session.available_roles.length > 0) {
+      return <Navigate to="/select-role" replace />;
+    }
+    if (!session.active_role || !allowedRoles.includes(session.active_role)) {
+      return <Navigate to="/unauthorized" replace />;
+    }
   }
 
   return <>{children}</>;

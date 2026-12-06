@@ -1,15 +1,21 @@
-"""Alembic async migration environment."""
+"""Alembic async migration environment.
+
+Migrations connect with MIGRATION_DATABASE_URL (placeme_migrator) and then
+SET ROLE to MIGRATION_DB_ROLE (placeme_owner) so every object they create is owned
+by the schema-owner role, never by the runtime role or the database superuser.
+"""
 
 import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
 from app.core.database import Base
+from app.modules.audit import models as _audit_models  # noqa: F401
 from app.modules.identity import models as _identity_models  # noqa: F401
 from app.modules.students import models as _students_models  # noqa: F401
 
@@ -22,11 +28,14 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    """Resolve database URL from application Settings."""
+    """Resolve the migration database URL; never falls back to the runtime URL."""
     settings = get_settings()
-    if not settings.database_url:
-        raise RuntimeError("DATABASE_URL must be configured before running Alembic.")
-    return settings.database_url
+    if not settings.migration_database_url:
+        raise RuntimeError(
+            "MIGRATION_DATABASE_URL must be configured before running Alembic "
+            "(see docs/DEVELOPMENT_GUIDE.md §0)."
+        )
+    return settings.migration_database_url
 
 
 def run_migrations_offline() -> None:
@@ -44,7 +53,14 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    """Configure context and execute migrations on a synchronous connection wrapper."""
+    """Assume the schema-owner role, then run migrations in one transaction."""
+    owner_role = get_settings().migration_db_role
+    if owner_role:
+        # Validated against a strict pattern in Settings; session-level so it
+        # survives the commit below and applies to the migration transaction.
+        connection.execute(text(f'SET ROLE "{owner_role}"'))
+        connection.commit()
+
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -64,6 +80,7 @@ async def run_async_migrations() -> None:
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args={"server_settings": {"application_name": "placeme-migrator"}},
     )
 
     async with connectable.connect() as connection:

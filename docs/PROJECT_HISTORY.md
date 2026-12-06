@@ -201,3 +201,111 @@ See [DECISIONS.md](DECISIONS.md) and [decisions/](decisions/). Retrospective rec
 ## Planned future phases
 
 See [PHASE_PLAN.md](PHASE_PLAN.md). It is a **working plan, not approved and not implemented**. Phase 01 (foundation & security hardening) is the proposed next phase; **no phase beyond 00 has been approved.**
+
+---
+
+## Git record — Phase 00 committed (2026-12-05)
+
+- Verified state before branching: `main...origin/main`, HEAD `f001d06`, only the 25 Phase 00 documentation files changed, `git diff --check` clean, no local or remote `mehul`.
+- Created the permanent development branch **`mehul`** (`git switch -c mehul`, changes carried over — nothing stashed, reset or discarded).
+- Staged the 25 Phase 00 files explicitly and committed **`af04625` — "docs: establish PlaceME project governance baseline"**.
+- Pushed with `git push -u origin mehul` → new remote branch; `origin/mehul` = `af04625`. Teammate commits untouched; nothing merged into `main`.
+- Branch policy adopted (owner instruction): `main` = stable; `mehul` = single long-lived development branch; one commit per reviewed phase; no per-phase branches; no force-push.
+
+## Phase 01 — Foundation hardening, database security and tenant integrity
+
+- **Date:** 2026-12-05
+- **Phase identifier:** Phase 01
+- **Objective:** establish a genuinely secure, tenant-isolated and auditable foundation (runtime RLS, role separation, multi-role membership, controlled registration, profile integrity, audit log).
+- **Scope:** work packages A–G; tests; migration `0004`; Compose/CI/env-template changes; documentation. Product features excluded.
+- **Major changes:**
+  - Database roles `placeme_owner` / `placeme_migrator` / `placeme_app` provisioned by the new idempotent `scripts/db/provision_roles.sh`; the API now connects as `placeme_app` (no superuser, no BYPASSRLS) and refuses privileged logins; Alembic and the seed run as `placeme_migrator` → `SET ROLE placeme_owner`.
+  - Migration `0004_role_separation_rls_audit`: least-privilege grant matrix, split membership policies, RLS on `users` and `refresh_sessions`, SECURITY DEFINER pre-auth lookups, `refresh_sessions.active_role`, append-only `audit_logs`.
+  - Multiple roles per tenant with an explicit, DB-verified active role (409 selection, immediate revocation); frontend role picker and corrected tenant switching; 401 refresh-and-retry.
+  - Self-registration disabled by default; public tenant list without UUIDs.
+  - Student-profile creation validated against membership; integrity errors mapped to 4xx; single unit of work per request.
+  - Backend/frontend containers no longer receive the whole `.env`.
+- **Decisions:** ADR-0011 (table classification), ADR-0012 (multi-role), ADR-0013 (registration), ADR-0014 (audit); ADR-0006 implemented; ADR-0003/0004/0005 updated.
+- **Files and modules affected:** see [PHASES/PHASE_01_FOUNDATION.md §7](PHASES/PHASE_01_FOUNDATION.md) (20 added, 44 modified, 0 deleted).
+- **Database and API contract changes:** migration `0004`; new roles; API changes in [API_CONTRACT.md §0](API_CONTRACT.md) (breaking: `/tenants` drops `id`; behavioural: register 403 by default, 409 role selection).
+- **Operational steps performed on the local dev environment:** backup (`~/placeme-backups/placeme_pre_phase01_20261205T153219Z.dump`, roles dump, `.env` copy); `.env` extended in place (new role passwords and URLs; existing entries preserved; values never printed); roles provisioned; backend/frontend recreated with `--no-deps` (Postgres untouched); `alembic upgrade head` → `0004`; seed re-run (added `multirole@northbridge.demo`). Original demo data preserved.
+- **Tests and actual results:** backend **75 passed** on a disposable PostgreSQL 16 with the real runtime credentials; 15 passed / 60 skipped without DB; ruff clean; migration round trip and `alembic check` clean; frontend ESLint 0 errors, tsc clean, **11 passed**, build OK; live SQL and HTTP evidence recorded in the phase report.
+- **Known limitations:** no rate limiting, security headers, refresh-reuse detection, password reset, email verification or onboarding flow; migrator credential present in the backend container; CI workflow change not yet executed on GitHub.
+- **Deferred work:** see [PHASES/PHASE_01_FOUNDATION.md §15](PHASES/PHASE_01_FOUNDATION.md).
+- **Git commit:** none yet — Phase 01 is uncommitted on `mehul` awaiting human review (base `af04625`).
+
+## Correction records (Phase 01)
+
+**C-09 — Phase 00 status statements superseded by Phase 01**
+- *Stated (Phase 00 docs and records above):* RLS "not enforced at runtime", KI-01/KI-02 open, runtime role is a superuser, `placeme_app` NOLOGIN, "no audit log", "registration open to any tenant", membership lookup can 500.
+- *Actual after Phase 01:* all of these were fixed and verified on 2026-12-05 (see Phase 01 entry). The Phase 00 records remain correct **as of their date** and are not edited; living documents (`IMPLEMENTATION_STATUS.md`, `PROJECT_CONTEXT.md`, §0 sections) now describe the Phase 01 state.
+
+**C-10 — "users / tenants / refresh_sessions are global and have no RLS by design" (ADR-0005, Phase 00)**
+- *Stated:* these three tables intentionally had no RLS.
+- *Actual after Phase 01:* `users` (self-only) and `refresh_sessions` (owner-only) now have RLS; only `tenants` and `alembic_version` remain without it. Reason: protect identities and session records from query bugs once the runtime role stopped bypassing RLS (ADR-0011).
+
+**C-11 — Integration test's RLS step (Phase 00 audit record)**
+- *Stated (Phase 00 audit record):* the DB-level RLS check "uses `SET LOCAL ROLE placeme_app`".
+- *Actual after Phase 01:* that step was rewritten to use the real runtime connection; the test suite grew from 15 to 75 backend tests and from 4 to 11 frontend tests.
+
+## Phase 01 security remediation — independent review findings (2026-12-06)
+
+- **Phase:** Phase 01 (same phase; remediation of findings from an independent adversarial review). Phase 02 not started.
+- **Branch / base:** `mehul`, base `af04625`; Phase 01 and remediation changes uncommitted.
+- **Objective:** fix every confirmed review finding, prove each fix with a test or configuration check, and correct overstated security claims.
+- **Major changes:**
+  - Environment: PostgreSQL administrator password changed **in the database** (SCRAM verifier, plaintext never sent) and `JWT_SECRET` regenerated — both had equalled the values published in `.env.example`; all dev ports bound to `127.0.0.1`; `postgres` no longer uses `env_file`; `.env.example` holds only invalid `CHANGE_ME_*` placeholders, which the API, seed and provisioning script refuse; the seed's hardcoded demo password removed (`DEMO_SEED_PASSWORD` required; `--reset-passwords`).
+  - Credential separation: the API container no longer receives `MIGRATION_DATABASE_URL`; new one-shot `migrate` Compose service (profile `tools`) runs Alembic and the seed; prod overlay preserves this.
+  - Migration `0005_default_acl_member_insert`: global default function ACL for `placeme_owner` (the 0004 schema-scoped revoke had no effect); runtime membership inserts restricted to students for the context user; owner-only provisioning policy.
+  - `core/database.py`: pool check-in resets RLS context (discarding the connection on failure); owner engine commits `SET ROLE`; engines hide bound parameters.
+  - Rejected registrations logged (`auth.registration.rejected`) instead of audited; `X-Request-ID` validated; in-process per-IP/per-email login limiter (429).
+  - Tests: exact SQLSTATE assertions; live runs fail on any skip; 57 new tests.
+- **Decisions:** ADR-0015 (interim login throttling; anonymous rejections logged); updates appended to ADR-0005, 0006, 0011, 0013, 0014.
+- **Operational steps on the dev environment:** verified backups `~/placeme-backups/placeme-phase01-remediation-20261205-234705.dump` (+ roles dump) and `…-pre0005-20261206-000026.dump`; administrator password rotated; `.env` updated in place (mode 600; values never printed); containers recreated with `docker compose up -d` (volume preserved); `migrate` service applied `0004 → 0005`; demo account passwords reset to the local `DEMO_SEED_PASSWORD`. Row counts identical before and after the migration.
+- **Tests and actual results:** backend **132 passed, 0 skipped** on a disposable PostgreSQL 16; 45 passed / 87 skipped without DB; ruff clean; fresh 0001→0005, round trip and `alembic check` clean; frontend 11 passed, tsc clean, ESLint 0 errors, build OK. GitHub CI not run.
+- **Known limitations:** RLS cannot stop arbitrary SQL as `placeme_app` (KI-24); the credential lookup still yields the hash of a known email to that role (KI-28); the audit log is append-only only against the runtime role (KI-27); the limiter is per process (KI-30).
+- **Status:** remediation implemented — **pending independent re-review and approval**. Not committed or pushed.
+- **Report:** [PHASES/PHASE_01_REMEDIATION.md](PHASES/PHASE_01_REMEDIATION.md).
+
+## Correction records (Phase 01 remediation)
+
+**C-12 — "Default privileges revoke EXECUTE on future `placeme_owner` functions from PUBLIC" (Phase 01 entry, DATABASE_SCHEMA §0, KI-02)**
+- *Stated:* migration 0004 made future owner functions non-executable by PUBLIC.
+- *Actual:* the `IN SCHEMA public` form recorded nothing (`pg_default_acl` was empty on the dev DB); new functions stayed executable by PUBLIC until `0005` (2026-12-06).
+
+**C-13 — "Audit log is immutable / triggers also stop superusers" (ADR-0014, DATABASE_SCHEMA, ARCHITECTURE, Phase 01 report)**
+- *Stated:* `audit_logs` was described as immutable, with triggers that "also stop superusers".
+- *Actual:* records are append-only against the runtime role only; `placeme_owner` can disable triggers/RLS or drop the table and a superuser can bypass the triggers. Corrected 2026-12-06.
+
+**C-14 — "Pooled connections cannot leak context" (EC-TEN-6, Phase 01 report)**
+- *Stated:* per-transaction `set_config(..., true)` made leakage impossible.
+- *Actual:* a session-level value (`set_config(..., false)`) survived into the next checkout of the same pooled connection. Fixed by the pool check-in reset (2026-12-06). The earlier test covered only transaction-local values.
+
+**C-15 — "Rejected registrations are audited" (ADR-0013, Phase 01 report)**
+- *Actual since 2026-12-06:* they are application-log events; the one `auth.registration.rejected` row already in the dev database stays (append-only).
+
+**C-16 — KI-26 "not rotated because the owner asked to preserve existing secrets" (Phase 01 report)**
+- *Actual:* the remediation instruction explicitly required rotation; it was performed on 2026-12-06.
+
+## Phase 01 final corrections, demo readiness and commit (2026-12-06)
+
+- **Phase:** Phase 01 (final required fixes from the **second independent review**, verdict *approvable with required fixes*). Phase 02 not started.
+- **Branch / base:** `mehul`, base `af04625`. Before the work: HEAD = `origin/mehul` = `af04625`; 48 tracked modified + 26 untracked files (as reported by the review); `git diff --check` clean.
+- **KI-28 documentation corrected:** the credential function is restricted to its intended callers and hashes are not exposed by normal API/frontend responses, **but** arbitrary SQL as `placeme_app` (or a compromised API process) can forge context and enumerate every user's email and Argon2id hash without knowing any email (the reviewer retrieved all 1,067 hashes in a disposable DB). No SQL-injection surface was found. Architectural limitation, not resolved; severity P3 → P2 (conditional).
+- **KI-24 documentation corrected:** under the same precondition, forged context lets SQL insert a refresh session for another user and redeem it via `/auth/refresh` (account takeover, potentially a T&P Admin) and create users/student enrolments in other tenants. Residual limitation / production hardening, severity P2 → P1 (conditional). New tracked item **KI-32** (SECURITY DEFINER session creation/rotation; revoke direct runtime `INSERT` on `refresh_sessions`) — not implemented. Updated: IMPLEMENTATION_STATUS, ADR-0005, ADR-0011, EC-TEN-9, DATABASE_SCHEMA, DECISIONS, PROJECT_CONTEXT, remediation report §20.
+- **Frontend typecheck corrected:** `typecheck` script `tsc --noEmit` → `tsc -b`. The old command checked **0 files** (root `tsconfig.json` has `"files": []`); `tsc -b` checks 23 `src` files + 2 config files, passes, and fails (exit 2) on an error injected into a scratch copy that `tsc --noEmit` missed (exit 0). CI already called `npm run typecheck`.
+- **Dev DB:** verified backup `~/placeme-backups/placeme-phase01-final-prerevoke-20261206-131806.dump` (33,624 B, mode 600, `pg_restore --list` OK, 7 `TABLE DATA`); then, in one transaction as the PostgreSQL administrator, all outstanding refresh sessions revoked (`revoked_at = now()`): **3 → 0 active**. Tenants/users/memberships/profiles/audit unchanged (2/7/8/2/9, audit content checksum identical); still at `0005`; fresh login/`/me`/logout verified. **Demo users must sign in again.**
+- **Final verification:** backend **132 passed, 0 failed, 0 skipped** on a disposable PostgreSQL 16 (fresh 0001→0005, `alembic check` clean); ruff clean, 50 files formatted; frontend typecheck clean, ESLint 0 errors (5 pre-existing warnings), Vitest **11 passed**, build OK; Compose dev/tools/prod configs valid; dev ports loopback-only; backend holds no migrator URL or `.env`; `.env` ignored, mode 600. GitHub CI **UNVERIFIED** (not run).
+- **Deployment handoff:** [DEPLOYMENT_HANDOFF_PHASE_01.md](DEPLOYMENT_HANDOFF_PHASE_01.md) (variables, prod-overlay steps, what the host must supply for HTTPS, smoke tests, limitations). No deployment performed; no public URL exists yet.
+- **Status:** Phase 01 remediation **complete**; committed once on `mehul` as `feat: complete PlaceME Phase 01 security foundation` (parent `af04625`) and pushed to `origin/mehul` — a **controlled hackathon demo candidate, not production-ready**. Not merged into `main`.
+
+## Correction records (Phase 01 final corrections)
+
+**C-17 — "Arbitrary SQL can fetch the hash of a *known* email (not enumerate accounts)" (KI-28, DATABASE_SCHEMA, ADR-0011, remediation report, entry above of 2026-12-06)**
+- *Actual:* all emails and hashes can be enumerated through ordinary `SELECT` under forged context; corrected 2026-12-06.
+
+**C-18 — "Forged context can choose any tenant" as the full KI-24 impact (ADR-0005 update, KI-24)**
+- *Actual:* it also allows refresh-session forgery for any user and thus account takeover via `/auth/refresh`; corrected 2026-12-06.
+
+**C-19 — "`tsc --noEmit` clean" (Phase 00 audit record, Phase 01 report, remediation report, TESTING_STRATEGY, entries above)**
+- *Actual:* that command checked 0 files; the frontend had not been type-checked by it. Replaced by `npm run typecheck` = `tsc -b` (clean, 2026-12-06).

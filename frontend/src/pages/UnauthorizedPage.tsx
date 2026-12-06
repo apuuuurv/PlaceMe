@@ -8,11 +8,11 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { getRoleDashboardPath, useAuth } from "@/features/auth/AuthContext";
+import { getLandingPath, useAuth } from "@/features/auth/AuthContext";
 
 export function UnauthorizedPage() {
   const { session } = useAuth();
-  const homePath = getRoleDashboardPath(session?.active_role);
+  const homePath = getLandingPath(session);
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-background px-4">

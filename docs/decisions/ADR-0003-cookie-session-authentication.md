@@ -27,3 +27,7 @@ XSS resistance; instant revocation through the session row.
 - `SameSite=Lax` and CSRF header are the CSRF defences; login/register/refresh are not CSRF-protected (low risk, documented).
 - Gaps: no rate limiting/lockout (KI-13), no refresh-reuse detection (KI-18), no password reset/email verification, `COOKIE_SECURE` defaults to false.
 - The frontend lacks automatic refresh-on-401 (KI-14).
+
+## Update — Phase 01 (2026-12-05)
+
+Cookies and CSRF unchanged. Refresh-token lookup now goes through the `auth_lookup_refresh_session` SECURITY DEFINER function because `refresh_sessions` is RLS-protected (ADR-0011). The frontend `apiRequest` now refreshes once and retries a request that failed with 401 (auth endpoints excluded). Still open: rate limiting/lockout (KI-13), refresh-reuse detection (KI-18), password reset, email verification.

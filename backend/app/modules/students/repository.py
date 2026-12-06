@@ -60,6 +60,17 @@ async def create_student_profile(
         graduation_year=graduation_year,
     )
     session.add(profile)
-    await session.commit()
-    await session.refresh(profile)
+    await session.flush()
     return profile
+
+
+async def roll_number_exists(
+    session: AsyncSession, *, tenant_id: uuid.UUID, roll_number: str
+) -> bool:
+    result = await session.execute(
+        select(StudentProfile.id).where(
+            StudentProfile.tenant_id == tenant_id,
+            StudentProfile.roll_number == roll_number,
+        )
+    )
+    return result.first() is not None

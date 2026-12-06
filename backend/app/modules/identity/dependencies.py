@@ -21,6 +21,8 @@ ACCESS_COOKIE_NAME = "placeme_access"
 REFRESH_COOKIE_NAME = "placeme_refresh"
 CSRF_COOKIE_NAME = "placeme_csrf"
 CSRF_HEADER_NAME = "X-CSRF-Token"
+TENANT_HEADER_NAME = "X-Tenant-ID"
+ROLE_HEADER_NAME = "X-Active-Role"
 
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -30,7 +32,10 @@ class AuthContext:
     user_id: uuid.UUID
     email: str
     full_name: str
+    is_active: bool
     session_id: uuid.UUID
+    # Requested context stored on the server-side session row. Not proof of access:
+    # get_tenant_context re-verifies both against tenant_memberships.
     active_tenant_id: uuid.UUID | None
     active_role: Role | None
 
@@ -41,6 +46,7 @@ class TenantContext:
     tenant_id: uuid.UUID
     role: Role
     membership_id: uuid.UUID
+    available_roles: tuple[Role, ...]
 
 
 def set_auth_cookies(
@@ -105,6 +111,15 @@ def verify_csrf_token(request: Request) -> None:
         )
 
 
+def _unauthenticated(detail: str, *, title: str = "Invalid Session") -> AppError:
+    return AppError(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        title=title,
+        detail=detail,
+        error_code="AUTH_UNAUTHENTICATED",
+    )
+
+
 async def get_current_auth(
     request: Request,
     db: AsyncSession = Depends(get_db_session),
@@ -113,11 +128,8 @@ async def get_current_auth(
     settings: Settings = request.app.state.settings
     access_token = request.cookies.get(ACCESS_COOKIE_NAME)
     if not access_token:
-        raise AppError(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            title="Authentication Required",
-            detail="You must be signed in to access this resource.",
-            error_code="AUTH_UNAUTHENTICATED",
+        raise _unauthenticated(
+            "You must be signed in to access this resource.", title="Authentication Required"
         )
 
     verify_csrf_token(request)
@@ -136,32 +148,23 @@ async def get_current_auth(
             error_code="AUTH_SESSION_EXPIRED",
         ) from exc
     except jwt.InvalidTokenError as exc:
-        raise AppError(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            title="Invalid Session",
-            detail="Authentication token is invalid.",
-            error_code="AUTH_UNAUTHENTICATED",
-        ) from exc
+        raise _unauthenticated("Authentication token is invalid.") from exc
 
     try:
         user_id = uuid.UUID(str(payload["sub"]))
         session_id = uuid.UUID(str(payload["sid"]))
-        tid_raw = payload.get("tid")
-        active_tenant_id = uuid.UUID(str(tid_raw)) if tid_raw else None
-        role_raw = payload.get("role")
-        active_role = Role(role_raw) if role_raw else None
     except (ValueError, KeyError) as exc:
-        raise AppError(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            title="Invalid Session",
-            detail="Malformed authentication claims.",
-            error_code="AUTH_UNAUTHENTICATED",
-        ) from exc
+        raise _unauthenticated("Malformed authentication claims.") from exc
+
+    # The signature-verified subject scopes this transaction; RLS then only exposes
+    # this user's session and user rows.
+    await identity_repo.set_rls_user_context(db, user_id)
 
     refresh_record = await identity_repo.get_refresh_session_by_id(db, session_id)
     now = datetime.now(UTC)
     if (
         refresh_record is None
+        or refresh_record.user_id != user_id
         or refresh_record.revoked_at is not None
         or refresh_record.expires_at <= now
     ):
@@ -174,23 +177,36 @@ async def get_current_auth(
 
     user = await identity_repo.get_user_by_id(db, user_id)
     if user is None or not user.is_active:
-        raise AppError(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            title="Unauthenticated",
-            detail="User account is inactive or unavailable.",
-            error_code="AUTH_UNAUTHENTICATED",
-        )
+        raise _unauthenticated("User account is inactive or unavailable.", title="Unauthenticated")
 
-    await identity_repo.set_rls_user_context(db, user.id)
+    try:
+        active_role = Role(refresh_record.active_role) if refresh_record.active_role else None
+    except ValueError:
+        active_role = None
 
     return AuthContext(
         user_id=user.id,
         email=user.email,
         full_name=user.full_name,
-        session_id=session_id,
-        active_tenant_id=active_tenant_id,
+        is_active=user.is_active,
+        session_id=refresh_record.id,
+        active_tenant_id=refresh_record.active_tenant_id,
         active_role=active_role,
     )
+
+
+def _parse_role_header(raw: str | None) -> Role | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return Role(raw.strip())
+    except ValueError as exc:
+        raise AppError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            title="Invalid Role Header",
+            detail=f"{ROLE_HEADER_NAME} must be one of: {', '.join(r.value for r in Role)}.",
+            error_code="INVALID_ROLE_HEADER",
+        ) from exc
 
 
 async def get_tenant_context(
@@ -198,8 +214,14 @@ async def get_tenant_context(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db_session),
 ) -> TenantContext:
-    """Resolve and verify tenant membership, then bind PostgreSQL RLS tenant context."""
-    header_tenant = request.headers.get("X-Tenant-ID")
+    """Resolve tenant and active role, verify both against the DB, then bind RLS context.
+
+    ``X-Tenant-ID`` / ``X-Active-Role`` are selectors only. The user's own memberships
+    are read under the user-scoped RLS policy, before any tenant context exists.
+    """
+    header_tenant = request.headers.get(TENANT_HEADER_NAME)
+    header_role = _parse_role_header(request.headers.get(ROLE_HEADER_NAME))
+
     if header_tenant:
         try:
             tenant_id = uuid.UUID(header_tenant.strip())
@@ -207,7 +229,7 @@ async def get_tenant_context(
             raise AppError(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 title="Invalid Tenant Header",
-                detail="X-Tenant-ID must be a valid UUID.",
+                detail=f"{TENANT_HEADER_NAME} must be a valid UUID.",
                 error_code="INVALID_TENANT_HEADER",
             ) from exc
     elif auth.active_tenant_id is not None:
@@ -220,10 +242,21 @@ async def get_tenant_context(
             error_code="TENANT_CONTEXT_REQUIRED",
         )
 
-    membership = await identity_repo.get_active_membership(
-        db, tenant_id=tenant_id, user_id=auth.user_id
-    )
-    if membership is None or membership.tenant.status != "active":
+    if header_role is not None:
+        requested_role = header_role
+    elif tenant_id == auth.active_tenant_id:
+        requested_role = auth.active_role
+    else:
+        requested_role = None
+
+    memberships = [
+        m
+        for m in await identity_repo.list_tenant_memberships_for_user(
+            db, tenant_id=tenant_id, user_id=auth.user_id
+        )
+        if m.status == "active" and m.tenant.status == "active"
+    ]
+    if not memberships:
         raise AppError(
             status_code=status.HTTP_403_FORBIDDEN,
             title="Tenant Access Denied",
@@ -231,18 +264,43 @@ async def get_tenant_context(
             error_code="AUTH_TENANT_FORBIDDEN",
         )
 
+    by_role = {Role(m.role): m for m in memberships}
+    available = tuple(sorted(by_role, key=lambda r: r.value))
+
+    if requested_role is not None:
+        if requested_role not in by_role:
+            raise AppError(
+                status_code=status.HTTP_403_FORBIDDEN,
+                title="Role Not Available",
+                detail="Your selected role is not an active membership in this college.",
+                error_code="AUTH_ROLE_FORBIDDEN",
+                extensions={"available_roles": [r.value for r in available]},
+            )
+        active_role = requested_role
+    elif len(available) == 1:
+        active_role = available[0]
+    else:
+        raise AppError(
+            status_code=status.HTTP_409_CONFLICT,
+            title="Role Selection Required",
+            detail="You hold several roles in this college; select one to continue.",
+            error_code="AUTH_ROLE_SELECTION_REQUIRED",
+            extensions={"available_roles": [r.value for r in available]},
+        )
+
     await identity_repo.set_rls_tenant_context(db, tenant_id)
 
     return TenantContext(
         user_id=auth.user_id,
         tenant_id=tenant_id,
-        role=Role(membership.role),
-        membership_id=membership.id,
+        role=active_role,
+        membership_id=by_role[active_role].id,
+        available_roles=available,
     )
 
 
 def require_roles(*allowed_roles: Role) -> Callable[..., TenantContext]:
-    """Dependency enforcing role-based access control within the verified tenant."""
+    """Dependency enforcing role-based access control on the verified active role."""
 
     async def _role_guard(
         tenant_ctx: TenantContext = Depends(get_tenant_context),

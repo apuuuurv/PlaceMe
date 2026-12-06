@@ -13,6 +13,7 @@ export interface ProblemDetail {
   instance?: string;
   error_code?: string;
   request_id?: string | null;
+  available_roles?: Role[];
 }
 
 export class ApiError extends Error {
@@ -40,8 +41,8 @@ export interface HealthReadinessResponse {
   };
 }
 
+/** Public college directory entry (the API no longer exposes tenant UUIDs here). */
 export interface TenantSummary {
-  id: string;
   slug: string;
   name: string;
 }
@@ -64,7 +65,13 @@ export interface UserInfo {
 export interface AuthSession {
   user: UserInfo;
   active_tenant_id: string | null;
+  /** Database-verified active role; null when none is selected or still valid. */
   active_role: Role | null;
+  /** Roles the user holds in the active tenant. */
+  available_roles: Role[];
+  /** True when the user must choose one of available_roles before using the workspace. */
+  role_selection_required: boolean;
+  /** One entry per (tenant, role) membership. */
   memberships: MembershipInfo[];
 }
 
@@ -72,6 +79,7 @@ export interface LoginPayload {
   email: string;
   password: string;
   tenant_slug?: string;
+  role?: Role;
 }
 
 export interface RegisterPayload {
@@ -113,11 +121,37 @@ function resolveUrl(path: string, useApiPrefix: boolean): string {
   return `${base}${normalizedPath}`;
 }
 
+let refreshInFlight: Promise<boolean> | null = null;
+
+/** Refresh the session once, sharing a single in-flight request between callers. */
+function refreshOnce(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = fetch(resolveUrl("/auth/refresh", true), {
+      method: "POST",
+      credentials: "include",
+      headers: { Accept: "application/json" },
+    })
+      .then((response) => response.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
 export async function apiRequest<T>(
   path: string,
-  options: RequestInit & { useApiPrefix?: boolean } = {},
+  options: RequestInit & { useApiPrefix?: boolean; retryOnUnauthorized?: boolean } = {},
 ): Promise<T> {
-  const { useApiPrefix = true, headers, method = "GET", ...rest } = options;
+  const {
+    useApiPrefix = true,
+    // Auth endpoints manage sessions themselves and are never retried.
+    retryOnUnauthorized = !path.startsWith("/auth/"),
+    headers,
+    method = "GET",
+    ...rest
+  } = options;
   const url = resolveUrl(path, useApiPrefix);
   const upperMethod = method.toUpperCase();
 
@@ -136,6 +170,11 @@ export async function apiRequest<T>(
     },
     ...rest,
   });
+
+  if (response.status === 401 && retryOnUnauthorized && (await refreshOnce())) {
+    // The access cookie expired; retry once with the rotated session (and new CSRF cookie).
+    return apiRequest<T>(path, { ...options, retryOnUnauthorized: false });
+  }
 
   const contentType = response.headers.get("content-type") ?? "";
   const isJson =
@@ -212,9 +251,10 @@ export function logoutUser(): Promise<void> {
   });
 }
 
-export function switchTenant(tenantId: string): Promise<AuthSession> {
+/** Switch active tenant and/or active role; the server verifies membership. */
+export function switchTenant(tenantId: string, role?: Role): Promise<AuthSession> {
   return apiRequest<AuthSession>("/auth/switch-tenant", {
     method: "POST",
-    body: JSON.stringify({ tenant_id: tenantId }),
+    body: JSON.stringify(role ? { tenant_id: tenantId, role } : { tenant_id: tenantId }),
   });
 }

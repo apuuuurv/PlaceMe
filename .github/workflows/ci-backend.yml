@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "backend/**"
+      - "scripts/db/**"
       - ".github/workflows/ci-backend.yml"
   pull_request:
     branches: [main]
     paths:
       - "backend/**"
+      - "scripts/db/**"
       - ".github/workflows/ci-backend.yml"
 
 jobs:
@@ -35,7 +37,15 @@ jobs:
           --health-retries=10
 
     env:
-      DATABASE_URL: postgresql+asyncpg://placeme_test:placeme_ci_password@localhost:5432/placeme_test
+      # CI-only throwaway credentials. placeme_test is the service container's superuser
+      # and is used only to provision roles and to prove the app refuses it.
+      ADMIN_DATABASE_URL: postgresql://placeme_test:placeme_ci_password@localhost:5432/placeme_test
+      TEST_ADMIN_DATABASE_URL: postgresql+asyncpg://placeme_test:placeme_ci_password@localhost:5432/placeme_test
+      PLACEME_APP_PASSWORD: ci_only_runtime_role_password_0123456789abcdef
+      PLACEME_MIGRATOR_PASSWORD: ci_only_migrator_role_password_0123456789abcdef
+      DATABASE_URL: postgresql+asyncpg://placeme_app:ci_only_runtime_role_password_0123456789abcdef@localhost:5432/placeme_test
+      MIGRATION_DATABASE_URL: postgresql+asyncpg://placeme_migrator:ci_only_migrator_role_password_0123456789abcdef@localhost:5432/placeme_test
+      MIGRATION_DB_ROLE: placeme_owner
       JWT_SECRET: ci_test_only_jwt_secret_minimum_32_characters
       APP_ENV: test
       RUN_LIVE_DB_TESTS: "1"
@@ -57,8 +67,14 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
 
-      - name: Run Alembic migrations
+      - name: Provision database roles (placeme_owner, placeme_migrator, placeme_app)
+        run: ../scripts/db/provision_roles.sh
+
+      - name: Run Alembic migrations as placeme_migrator
         run: uv run alembic upgrade head
+
+      - name: Check models match migrations
+        run: uv run alembic check
 
       - name: Run pytest suite
         run: uv run pytest -v

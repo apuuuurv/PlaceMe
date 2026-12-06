@@ -1,10 +1,15 @@
 """HTTP endpoints for authentication, sessions, and tenant discovery."""
 
+import logging
+
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.database import get_db_session
+from app.core.exceptions import AppError
+from app.core.logging import log_event
+from app.core.rate_limit import LoginRateLimiter
 from app.modules.identity import repository as identity_repo
 from app.modules.identity import service as identity_service
 from app.modules.identity.dependencies import (
@@ -14,19 +19,28 @@ from app.modules.identity.dependencies import (
     get_current_auth,
     set_auth_cookies,
 )
-from app.modules.identity.models import Role
 from app.modules.identity.schemas import (
     AuthSessionOut,
     LoginRequest,
-    MembershipOut,
     RegisterRequest,
     SwitchTenantRequest,
-    TenantOut,
-    UserOut,
+    TenantPublicOut,
 )
+
+logger = logging.getLogger(__name__)
 
 auth_router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 tenants_router = APIRouter(prefix="/api/v1/tenants", tags=["Tenants"])
+
+
+def _set_cookies(response: Response, settings: Settings, issued) -> None:
+    set_auth_cookies(
+        response,
+        settings=settings,
+        access_token=issued.access_token,
+        refresh_token=issued.refresh_token,
+        csrf_token=issued.csrf_token,
+    )
 
 
 @auth_router.post(
@@ -40,15 +54,10 @@ async def register(
     response: Response,
     db: AsyncSession = Depends(get_db_session),
 ) -> AuthSessionOut:
+    """Student self-registration. Disabled unless ALLOW_PUBLIC_REGISTRATION=true."""
     settings: Settings = request.app.state.settings
     issued = await identity_service.register_student(db, settings=settings, payload=payload)
-    set_auth_cookies(
-        response,
-        settings=settings,
-        access_token=issued.access_token,
-        refresh_token=issued.refresh_token,
-        csrf_token=issued.csrf_token,
-    )
+    _set_cookies(response, settings, issued)
     return issued.session_out
 
 
@@ -59,15 +68,37 @@ async def login(
     response: Response,
     db: AsyncSession = Depends(get_db_session),
 ) -> AuthSessionOut:
+    """Sign in. Failed attempts are throttled per client IP and per email (in-process)."""
     settings: Settings = request.app.state.settings
-    issued = await identity_service.login_user(db, settings=settings, payload=payload)
-    set_auth_cookies(
-        response,
-        settings=settings,
-        access_token=issued.access_token,
-        refresh_token=issued.refresh_token,
-        csrf_token=issued.csrf_token,
-    )
+    limiter: LoginRateLimiter = request.app.state.login_rate_limiter
+    # Direct peer address. Behind a proxy this is the proxy's address unless the
+    # server is configured to trust forwarded headers (production preparation).
+    client_ip = request.client.host if request.client else "unknown"
+    email = str(payload.email)
+
+    if settings.login_rate_limit_enabled:
+        retry_after = limiter.retry_after(ip=client_ip, email=email)
+        if retry_after is not None:
+            # Logged, not audited: throttled requests must not grow the audit table.
+            logger.warning(
+                "Login attempt throttled",
+                extra=log_event("auth.login.rate_limited", retry_after=retry_after),
+            )
+            raise AppError(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                title="Too Many Attempts",
+                detail="Too many sign-in attempts. Please wait and try again.",
+                error_code="AUTH_RATE_LIMITED",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    try:
+        issued = await identity_service.login_user(db, settings=settings, payload=payload)
+    except AppError as exc:
+        if settings.login_rate_limit_enabled and exc.error_code == "AUTH_INVALID_CREDENTIALS":
+            limiter.record_failure(ip=client_ip, email=email)
+        raise
+    _set_cookies(response, settings, issued)
     return issued.session_out
 
 
@@ -82,13 +113,7 @@ async def refresh(
     issued = await identity_service.refresh_user_session(
         db, settings=settings, raw_refresh_token=raw_refresh
     )
-    set_auth_cookies(
-        response,
-        settings=settings,
-        access_token=issued.access_token,
-        refresh_token=issued.refresh_token,
-        csrf_token=issued.csrf_token,
-    )
+    _set_cookies(response, settings, issued)
     return issued.session_out
 
 
@@ -100,11 +125,7 @@ async def logout(
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
     settings: Settings = request.app.state.settings
-    await identity_service.logout_session(
-        db,
-        session_id=auth.session_id,
-        raw_refresh_token=request.cookies.get(REFRESH_COOKIE_NAME),
-    )
+    await identity_service.logout_session(db, auth=auth)
     clear_auth_cookies(response, settings=settings)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
@@ -115,28 +136,8 @@ async def me(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db_session),
 ) -> AuthSessionOut:
-    memberships = await identity_repo.list_user_memberships(db, auth.user_id)
-    membership_dtos = [
-        MembershipOut(
-            tenant_id=m.tenant_id,
-            tenant_slug=m.tenant.slug,
-            tenant_name=m.tenant.name,
-            role=Role(m.role),
-            status=m.status,
-        )
-        for m in memberships
-    ]
-    return AuthSessionOut(
-        user=UserOut(
-            id=auth.user_id,
-            email=auth.email,
-            full_name=auth.full_name,
-            is_active=True,
-        ),
-        active_tenant_id=auth.active_tenant_id,
-        active_role=auth.active_role,
-        memberships=membership_dtos,
-    )
+    """Current session; tenant and role are re-verified against the database."""
+    return await identity_service.get_session_state(db, auth=auth)
 
 
 @auth_router.post("/switch-tenant", response_model=AuthSessionOut, status_code=status.HTTP_200_OK)
@@ -147,26 +148,21 @@ async def switch_tenant(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db_session),
 ) -> AuthSessionOut:
+    """Switch active tenant and/or active role (the target tenant may be the current one)."""
     settings: Settings = request.app.state.settings
-    issued = await identity_service.switch_active_tenant(
+    issued = await identity_service.switch_active_context(
         db,
         settings=settings,
-        user_id=auth.user_id,
-        session_id=auth.session_id,
+        auth=auth,
         target_tenant_id=payload.tenant_id,
+        requested_role=payload.role,
     )
-    set_auth_cookies(
-        response,
-        settings=settings,
-        access_token=issued.access_token,
-        refresh_token=issued.refresh_token,
-        csrf_token=issued.csrf_token,
-    )
+    _set_cookies(response, settings, issued)
     return issued.session_out
 
 
-@tenants_router.get("", response_model=list[TenantOut], status_code=status.HTTP_200_OK)
-async def list_tenants(db: AsyncSession = Depends(get_db_session)) -> list[TenantOut]:
-    """List active colleges for sign-in and registration selection."""
+@tenants_router.get("", response_model=list[TenantPublicOut], status_code=status.HTTP_200_OK)
+async def list_tenants(db: AsyncSession = Depends(get_db_session)) -> list[TenantPublicOut]:
+    """Public college directory for the sign-in form (slug and name only)."""
     tenants = await identity_repo.list_active_tenants(db)
-    return [TenantOut(id=t.id, slug=t.slug, name=t.name) for t in tenants]
+    return [TenantPublicOut(slug=t.slug, name=t.name) for t in tenants]

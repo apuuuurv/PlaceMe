@@ -11,6 +11,11 @@ request_id_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+def log_event(name: str, **fields: str | int | bool | None) -> dict[str, object]:
+    """``extra=`` payload for a structured log event (never pass secrets or bodies)."""
+    return {"event": name, "event_data": fields}
+
+
 class JsonFormatter(logging.Formatter):
     """Format log records as single-line JSON for container and CI logs."""
 
@@ -24,6 +29,11 @@ class JsonFormatter(logging.Formatter):
         req_id = request_id_ctx.get()
         if req_id is not None:
             payload["request_id"] = req_id
+        # Structured security events: logger.warning(msg, extra=log_event(name, **fields)).
+        event = getattr(record, "event", None)
+        if event is not None:
+            payload["event"] = event
+            payload["data"] = getattr(record, "event_data", {})
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, default=str)

@@ -10,14 +10,46 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { getRoleDashboardPath, useAuth } from "@/features/auth/AuthContext";
+import { getLandingPath, useAuth } from "@/features/auth/AuthContext";
 import {
   ApiError,
   fetchTenants,
   type TenantSummary,
 } from "@/lib/api-client";
+import { SELF_REGISTRATION_ENABLED } from "@/lib/config";
 
 export function RegisterPage() {
+  if (!SELF_REGISTRATION_ENABLED) {
+    return <RegistrationDisabled />;
+  }
+  return <RegisterForm />;
+}
+
+function RegistrationDisabled() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-background px-4 py-10">
+      <Card className="w-full max-w-md">
+        <CardHeader>
+          <CardTitle className="text-xl">Self-registration is unavailable</CardTitle>
+          <CardDescription>
+            Student accounts are created by your college&apos;s Training &amp;
+            Placement office. Contact them for access.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Link
+            to="/login"
+            className="text-sm font-medium text-primary underline-offset-4 hover:underline"
+          >
+            Back to sign in
+          </Link>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function RegisterForm() {
   const { status, session, register } = useAuth();
   const navigate = useNavigate();
 
@@ -44,7 +76,7 @@ export function RegisterPage() {
 
   if (status === "authenticated" && session) {
     return (
-      <Navigate to={getRoleDashboardPath(session.active_role)} replace />
+      <Navigate to={getLandingPath(session)} replace />
     );
   }
 
@@ -61,7 +93,7 @@ export function RegisterPage() {
         ...(rollNumber.trim() ? { roll_number: rollNumber.trim() } : {}),
         department,
       });
-      navigate(getRoleDashboardPath(nextSession.active_role), {
+      navigate(getLandingPath(nextSession), {
         replace: true,
       });
     } catch (err) {
@@ -144,7 +176,7 @@ export function RegisterPage() {
                   className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                 >
                   {tenants.map((t) => (
-                    <option key={t.id} value={t.slug}>
+                    <option key={t.slug} value={t.slug}>
                       {t.name}
                     </option>
                   ))}

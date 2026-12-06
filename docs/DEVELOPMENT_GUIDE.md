@@ -3,32 +3,85 @@
 > ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
 > Sections 1–8 are the teammate's original guide, preserved. Several statements describe **intended** practice or files that **do not exist**; they are annotated inline with *Phase 00 note*. **§0 below is the verified, actual workflow.**
 
-## 0. Actual local workflow (verified)
+## 0. Actual local workflow (verified, Phase 01 + remediation 2026-12-06)
+
+### 0.1 Database roles in one paragraph
+The Postgres image creates one **administrator** superuser (`POSTGRES_USER`). Since Phase 01 the application never uses it. `scripts/db/provision_roles.sh` (run as that administrator) creates `placeme_owner` (owns the schema, cannot log in), `placeme_migrator` (Alembic/seed; may `SET ROLE placeme_owner`) and `placeme_app` (the only role FastAPI uses; no superuser, no BYPASSRLS). **Credential placement:** the `backend` (API) container receives only the runtime `DATABASE_URL`; the one-shot **`migrate`** service (Compose profile `tools`) is the only service that receives `MIGRATION_DATABASE_URL`; `postgres` receives only `POSTGRES_DB/USER/PASSWORD`. See [ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md). **Changing `POSTGRES_USER`/`POSTGRES_PASSWORD` in `.env` does not change roles in an existing volume** — the image's init scripts only run on an empty data directory; provisioning is always explicit.
+
+### 0.2 Fresh clone (empty database volume)
 
 ```bash
-cp .env.example .env                 # set strong POSTGRES_PASSWORD and a random JWT_SECRET (>= 32 chars); never commit .env
-docker compose up -d --build         # postgres, backend (uvicorn --reload), frontend (vite dev)
-docker compose exec -T backend uv run alembic upgrade head          # MANUAL — not run on container start
-docker compose exec -T backend uv run python -m app.scripts.seed_demo   # MANUAL, dev only; refuses APP_ENV=production
-docker compose ps                    # all three should be healthy
+cp .env.example .env && chmod 600 .env
+# Replace EVERY CHANGE_ME_* value (the repository is public; the API, seed and provisioning
+# script refuse the placeholders). App and migrator passwords must differ (>= 32 chars):
+#   python3 -c "import secrets; print(secrets.token_hex(32))"
+# DEMO_SEED_PASSWORD: >= 12 chars with upper, lower and digit, e.g.
+#   python3 -c "import secrets; print(secrets.token_urlsafe(24))"   (retry until it has a digit)
+docker compose up -d --build                                    # postgres, backend, frontend (127.0.0.1 only)
+./scripts/db/provision_roles.sh                                 # as the DB administrator
+docker compose --profile tools run --rm migrate                 # alembic upgrade head as placeme_migrator → placeme_owner
+docker compose --profile tools run --rm migrate python -m app.scripts.seed_demo   # dev only
+docker compose ps                                               # all healthy
 ```
 
-- Frontend `http://localhost:5173`, backend `http://localhost:8000` (`/docs`, `/health/ready`).
-- `docker compose down` is safe; **`docker compose down -v` deletes the Postgres volume**.
-- Backend source and frontend source are bind-mounted, so edits hot-reload; `.venv` and `node_modules` live in named volumes.
-- **Testing:** follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md). Do **not** run the live-DB pytest scenario against this dev database (KI-11).
-- **Known critical issue:** the app connects to Postgres as a superuser, so RLS is not enforced at runtime (KI-01) — see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
-- Full project orientation: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). Agent rules: [`../CLAUDE.md`](../CLAUDE.md).
+Other one-shot tool commands (the container exits and is removed afterwards):
+
+```bash
+docker compose --profile tools run --rm migrate alembic current
+docker compose --profile tools run --rm migrate alembic heads
+docker compose --profile tools run --rm migrate alembic check
+docker compose --profile tools run --rm migrate python -m app.scripts.seed_demo --reset-passwords   # demo accounts → current DEMO_SEED_PASSWORD
+```
+
+`docker compose exec backend alembic …` **no longer works by design**: the API container has no migrator credential (ADR-0006 update).
+
+### 0.3 Upgrading an existing pre-Phase-01 environment (what was done on 2026-12-05)
+
+> *Historical record.* Steps 6–7 used `docker compose exec -T backend …`, which stopped working in the remediation; today use `docker compose --profile tools run --rm migrate` and `… migrate python -m app.scripts.seed_demo`. Environments upgraded this way must also follow §0.6.
+
+1. **Back up** (outside the repo): `docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > ~/placeme-backups/placeme_<ts>.dump` and `pg_dumpall --roles-only` likewise; `chmod 600`; check the dump with `pg_restore --list`. Copy `.env` to the backup folder too.
+2. **Extend `.env` in place** (keep every existing entry): add `POSTGRES_APP_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD` (distinct, high-entropy), set `DATABASE_URL=postgresql+asyncpg://placeme_app:<app pw>@postgres:5432/<db>`, add `MIGRATION_DATABASE_URL=postgresql+asyncpg://placeme_migrator:<migrator pw>@postgres:5432/<db>`, `MIGRATION_DB_ROLE=placeme_owner`, `ALLOW_PUBLIC_REGISTRATION=false`, `VITE_ENABLE_SELF_REGISTRATION=false`. URL-encode passwords if they contain special characters (hex passwords need no encoding).
+3. `docker compose config -q` (validates the required variables).
+4. `./scripts/db/provision_roles.sh` — creates the roles, sets their passwords, and transfers ownership of the existing tables to `placeme_owner`.
+5. `docker compose up -d --no-deps backend frontend` — recreates only the app containers with the new environment (the Postgres container and volume are untouched).
+6. `docker compose exec -T backend uv run alembic upgrade head` — applies `0004` as the migrator.
+7. `docker compose exec -T backend uv run python -m app.scripts.seed_demo` — idempotent; adds the multi-role demo account.
+8. Verify: `curl -s localhost:8000/health/ready` → `ready`; as the administrator, `SELECT usename, application_name FROM pg_stat_activity WHERE datname = current_database();` shows the API as `placeme_app` / `placeme-api`.
+
+### 0.4 Rollback
+- Code: revert the Phase 01 commit (or discard the uncommitted changes) and restore the old `.env` from the backup.
+- Schema: `docker compose exec -T backend uv run alembic downgrade 0003_rls_app_role` (as the migrator) restores the 0003 grants and policies but **drops `audit_logs` and its records** and the `active_role` column. Roles created by provisioning remain (harmless). With an old `.env` the app reconnects as the superuser (the pre-Phase-01 insecure state).
+- Full restore: `pg_restore --clean --if-exists` from the dump into the database (destructive; administrator only).
+- **Remediation (0005):** `docker compose --profile tools run --rm migrate alembic downgrade 0004_role_separation_rls_audit` restores the 0004 membership INSERT policy and the built-in function default (no data loss) — **take a backup first and do not do this casually on the dev DB**. Compose/settings changes are reverted with the code. A rotated administrator password cannot be "un-rotated" from Git (the old one is public); restore from `~/placeme-backups/*.roles.sql` only if you must.
+
+### 0.5 Day-to-day
+- Frontend `http://localhost:5173`, backend `http://localhost:8000` (`/docs`, `/health/ready`). Since the remediation all three host ports (5432, 8000, 5173) are bound to **`127.0.0.1` only** — other machines on the network cannot reach them (IPv4 loopback only; `::1` is not bound). To expose a port deliberately, change the binding in a local override file, never in the shared `docker-compose.yml`. `docker compose down` is safe; **`docker compose down -v` deletes the database volume**.
+- Source is bind-mounted (hot reload); `.venv`/`node_modules` live in named volumes. **No service uses `env_file`**: each receives only the variables listed in `docker-compose.yml`, so neither the administrator password nor the migrator credential enters the API container, and PostgreSQL never sees `JWT_SECRET` or the URLs.
+- If the backend refuses to start serving data with `PrivilegedDatabaseRoleError` / `/health/ready` = 503, `DATABASE_URL` points at a superuser or BYPASSRLS role — fix the URL, never disable the guard.
+- Demo accounts: §8 (plus `multirole@northbridge.demo`, roles `tnp_admin` + `assessor`); password = your local `DEMO_SEED_PASSWORD`. Self-registration is disabled by default.
+- **Login throttling:** after 10 failed sign-ins for one email or 30 from one client address within 15 minutes, `/auth/login` answers `429` until the window ends. Behind the Vite proxy every browser shares the proxy's address. Restarting the backend clears the counters (in-process limiter, ADR-0015).
+
+### 0.6 Credential rotation (performed 2026-12-06; repeat if a secret leaks)
+
+Never put a secret on a command line, in shell history or in logs.
+
+- **`JWT_SECRET`:** generate `secrets.token_hex(32)`, write it into `.env` with an editor or a script that writes the file directly (keep mode 600), then `docker compose up -d backend`. All access tokens signed with the old value stop verifying immediately; refresh cookies are opaque database sessions (SHA-256 of a random token, not signed with `JWT_SECRET`), so a still-valid refresh session can obtain a new access token. Revoke sessions in the database if the old secret was abused.
+- **PostgreSQL administrator (`POSTGRES_USER`):** editing `POSTGRES_PASSWORD` in `.env` alone does **nothing** for an existing volume. Change the role password in the database, then update `.env` to match. Prefer sending a SCRAM-SHA-256 verifier so the plaintext never reaches the server: compute it locally (PBKDF2-SHA256, 4096 iterations, per RFC 7677) and pipe `ALTER ROLE "<admin>" PASSWORD 'SCRAM-SHA-256$4096:…';` into `docker exec -i placeme-postgres psql -U "<admin>" -d "<db>" -f -` (stdin, not argv). Interactive alternative: `docker exec -it placeme-postgres psql -U <admin> -d <db>` then `\password <admin>` (psql hashes client-side). Verify the new password works and the old one fails over TCP (`host … scram-sha-256` rule; connections to `127.0.0.1` *inside* the container are `trust`).
+- **Runtime / migrator passwords:** set new values for `POSTGRES_APP_PASSWORD` / `POSTGRES_MIGRATOR_PASSWORD` and the matching URLs in `.env`, rerun `./scripts/db/provision_roles.sh` (it sets both role passwords from `.env`), then `docker compose up -d backend`.
+- **Demo accounts:** set a new `DEMO_SEED_PASSWORD`, then `docker compose --profile tools run --rm migrate python -m app.scripts.seed_demo --reset-passwords`.
+- Take and verify a `pg_dump -Fc` backup before any role change (§0.3 step 1).
+- **Testing:** follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md); live-DB tests run only against a disposable database.
+- Full orientation: [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md). Agent rules: [`../CLAUDE.md`](../CLAUDE.md).
 
 **Discrepancies between the original guide below and the repository**
 
 | Original statement | Reality |
 |---|---|
-| `.env.example` includes `TOKEN_ENCRYPTION_KEY`, `GITHUB_*`, `JWT_SECRET=replace_with_…` | Actual `.env.example` has **no** encryption-key or GitHub variables (those are PLANNED, Phase 05) and adds `APP_NAME`, `VITE_PROXY_TARGET` |
-| Backend runs `alembic upgrade head` via entrypoint | Migrations are a manual step |
+| `.env.example` includes `TOKEN_ENCRYPTION_KEY`, `GITHUB_*`, `JWT_SECRET=replace_with_…` | Actual `.env.example` has **no** encryption-key or GitHub variables (PLANNED, Phase 05); it adds `APP_NAME`, `VITE_PROXY_TARGET` and, since Phase 01, the role passwords, `MIGRATION_DATABASE_URL`, `MIGRATION_DB_ROLE`, registration flags and (remediation) `DEMO_SEED_PASSWORD`; every secret is an invalid `CHANGE_ME_*` placeholder |
+| Backend runs `alembic upgrade head` via entrypoint | Migrations are a manual step in the one-shot `migrate` tools service, run as `placeme_migrator` after role provisioning |
 | `backend/tests/unit/` and `backend/tests/integration/` | Tests are flat in `backend/tests/` |
 | `uv run mypy app` | mypy is not configured |
-| `ci-docker.yml`; CI runs `alembic check` and type checks | **Do not exist** (only `ci-backend.yml`, `ci-frontend.yml`) |
+| `ci-docker.yml`; CI runs `alembic check` and type checks | `ci-docker.yml` and type checks **do not exist**; `alembic check` was added to `ci-backend.yml` in Phase 01 |
 | 3-person team, protected `main`, 1 required review, Conventional Commits, branch naming | **UNVERIFIED** — GitHub settings are not inspectable from the repo; all commits so far are by one author account and the history was squashed before push |
 | Workstream ownership (Engineers A/B/C) | Historical team proposal; not enforced by the repo |
 
@@ -59,9 +112,9 @@ flowchart LR
 
 | Service | Image / Build | Internal Port | Host Port | Responsibilities & Volumes |
 |---|---|---|---|---|
-| `postgres` | `postgres:16-alpine` | `5432` | `5432` | Persistent volume `postgres_data`; healthcheck (`pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}`). |
-| `backend` | `./backend/Dockerfile` (`python:3.12-slim` + `uv`) | `8000` | `8000` | Depends on `postgres` (`condition: service_healthy`). Runs `uv run alembic upgrade head` (via controlled entrypoint or explicit make/compose command) and `uvicorn app.main:app --reload`. Mounts `./backend:/app` and preserves `/app/.venv` in an anonymous/named volume so host OS binaries never collide with container Linux wheels. |
-| `frontend` | `./frontend/Dockerfile` (`node:22-alpine`) | `5173` | `5173` | Depends on `backend`. Runs Vite dev server (`npm run dev -- --host 0.0.0.0`) with proxy `/api` -> `http://backend:8000`. Mounts `./frontend:/app` and isolates `/app/node_modules` in a dedicated volume. |
+| `postgres` | `postgres:16-alpine` | `5432` | `5432` | Persistent volume `postgres_data`; healthcheck (`pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}`). *(Actual since the remediation: host binding `127.0.0.1:5432`; receives only `POSTGRES_DB/USER/PASSWORD`.)* |
+| `backend` | `./backend/Dockerfile` (`python:3.12-slim` + `uv`) | `8000` | `8000` | Depends on `postgres` (`condition: service_healthy`). Runs `uv run alembic upgrade head` (via controlled entrypoint or explicit make/compose command) and `uvicorn app.main:app --reload`. *(Actual: migrations do **not** run here — they run in the separate `migrate` tools service; host binding `127.0.0.1:8000`.)* Mounts `./backend:/app` and preserves `/app/.venv` in an anonymous/named volume so host OS binaries never collide with container Linux wheels. |
+| `frontend` | `./frontend/Dockerfile` (`node:22-alpine`) | `5173` | `5173` | Depends on `backend`. Runs Vite dev server (`npm run dev -- --host 0.0.0.0` inside the container) with proxy `/api` -> `http://backend:8000`. *(Actual host binding: `127.0.0.1:5173`.)* Mounts `./frontend:/app` and isolates `/app/node_modules` in a dedicated volume. |
 
 ### Why Volume Isolation Matters on macOS + Linux Teams
 - Mounting `./backend:/app` and `./frontend:/app` directly would overwrite Linux-compiled `.venv` or `node_modules` with macOS/Windows host artifacts (or blank directories).
@@ -177,13 +230,13 @@ Splitting by **vertical domain slices** minimizes merge conflicts while keeping 
 
 ### Frontend Testing (`Vitest` + React Testing Library)
 - Component & flow tests for protected routes, role-based navigation guards, form validation, and RFC 7807 error banner rendering.
-- **Static Checks:** `npm run lint`, `npx tsc --noEmit`, `npm run build`.
+- **Static Checks:** `npm run lint`, `npm run typecheck` (= `tsc -b`; builds the referenced `tsconfig.app.json` + `tsconfig.node.json`. *Do not use `tsc --noEmit`: the root `tsconfig.json` has `"files": []`, so it checks nothing*), `npm run build`.
 
 ---
 
 ## 6. GitHub Actions CI/CD Workflows
 
-> *Phase 00 note:* only workflows 1 and 2 exist; `ci-docker.yml` is **NOT IMPLEMENTED**; `alembic check` and type checking are not run in CI.
+> *Phase 00 note:* only workflows 1 and 2 exist; `ci-docker.yml` is **NOT IMPLEMENTED**; type checking is not run in CI. *Phase 01:* `ci-backend.yml` now provisions roles, migrates as `placeme_migrator`, runs `alembic check`, and tests with the runtime role (run not yet verified on GitHub).
 
 
 Three lean workflows in `.github/workflows/`:
@@ -196,7 +249,7 @@ Three lean workflows in `.github/workflows/`:
    - Runs `pytest`.
 2. **`ci-frontend.yml`** (triggers on PRs & pushes affecting `frontend/**` or `.github/workflows/ci-frontend.yml`):
    - Uses `actions/setup-node` with `npm` cache.
-   - Runs `npm ci`, `npm run lint`, `npx tsc --noEmit`, `npm test`, `npm run build`.
+   - Runs `npm ci`, `npm run lint`, `npm run typecheck` (`tsc -b`), `npm test`, `npm run build`.
 3. **`ci-docker.yml`** (triggers on PRs to `main` touching Dockerfiles or `docker-compose.yml`):
    - Validates `docker compose config` and verifies container images build cleanly.
 
@@ -204,7 +257,7 @@ Three lean workflows in `.github/workflows/`:
 
 ## 7. Quickstart Setup (Target Developer Experience Once M0 Is Implemented)
 
-> *Phase 00 note:* M0 is now implemented; use the verified workflow in §0 (the block below is the original target). `TOKEN_ENCRYPTION_KEY` does not exist.
+> *Phase 00 note:* M0 is now implemented; use the verified workflow in §0 (the block below is the original target). `TOKEN_ENCRYPTION_KEY` does not exist. *Remediation note:* step 4 must be `docker compose --profile tools run --rm migrate`; the backend container cannot run migrations.
 
 
 ```bash
@@ -235,16 +288,16 @@ docker compose exec frontend npm test
 
 ## 8. Local Demo Accounts (Development Only)
 
-> *Phase 00 note:* accurate for `seed_demo.py` (verified). These are local-only credentials; the seed script runs as the DB superuser.
+> *Phase 00 note:* accurate for `seed_demo.py` (verified). These are local-only credentials. *Phase 01:* the seed now runs as `placeme_migrator` → `placeme_owner` (not the superuser) and adds `multirole@northbridge.demo` (`tnp_admin` + `assessor`). *Remediation (2026-12-06):* the built-in default password was removed (it was published in this public repository); `DEMO_SEED_PASSWORD` is now required.
 
 
 For local testing after running Alembic migrations, seed the demonstration colleges (`northbridge-tech`, `southgate-univ`) and synthetic role accounts:
 
 ```bash
-docker compose exec backend uv run python -m app.scripts.seed_demo
+docker compose --profile tools run --rm migrate python -m app.scripts.seed_demo
 ```
 
-By default, the local seed script assigns `PlaceMeDemo!2026` (overridable via `DEMO_SEED_PASSWORD`, and blocked when `APP_ENV=production`):
+The seed assigns the password in your local `.env` **`DEMO_SEED_PASSWORD`** (required: no default; ≥ 12 characters with upper case, lower case and a digit; `CHANGE_ME*` and previously published values are refused; blocked when `APP_ENV=production`). Existing accounts keep their password unless you pass `--reset-passwords`:
 
 | Role | Email | College Slug |
 |---|---|---|

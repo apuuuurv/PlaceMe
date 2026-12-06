@@ -1,7 +1,7 @@
 # PlaceME — API Contract
 
 > ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
-> This document is **mostly a planned design** inherited from the original blueprint. **Only the 13 operations in §0 are implemented.** Everything in §1–§3 is **PLANNED** unless §0 or a section note says otherwise. Where this document and the live `/openapi.json` differ, **the running code wins** ([ENGINEERING_CONTRACTS.md §1](ENGINEERING_CONTRACTS.md)).
+> This document is **mostly a planned design** inherited from the original blueprint. **Only the 13 operations in §0 are implemented** (§0 updated for Phase 01). Everything in §1–§3 is **PLANNED** unless §0 or a section note says otherwise. Where this document and the live `/openapi.json` differ, **the running code wins** ([ENGINEERING_CONTRACTS.md §1](ENGINEERING_CONTRACTS.md)).
 > Original title was "Initial API Contract"; its planned content is preserved below.
 
 > **Base URL:** `/api/v1`  
@@ -10,51 +10,64 @@
 
 ---
 
-## 0. Implemented API (verified 2026-12-05 against live `/openapi.json` and source)
+## 0. Implemented API (verified 2026-12-06, Phase 01 remediation, against live `/openapi.json` and source)
 
-Base path `/api/v1` (health endpoints are unprefixed). Errors are RFC 7807 `application/problem+json` with `type: "about:blank"`, `title`, `status`, `detail`, `instance`, `error_code`, `request_id` (a UUID, not the `req_…` form shown in §1), plus `errors[]` on 422. Every response carries `X-Request-ID`.
+Base path `/api/v1` (health endpoints are unprefixed). Errors are RFC 7807 `application/problem+json` with `type: "about:blank"`, `title`, `status`, `detail`, `instance`, `error_code`, `request_id`, plus `errors[]` on 422 and optional extension members (e.g. `available_roles`). Every response carries `X-Request-ID`.
 
-**Cookie auth:** `placeme_access` (JWT, HttpOnly), `placeme_refresh` (opaque, HttpOnly, path `/api/v1/auth`), `placeme_csrf` (readable). All **authenticated** mutating requests (POST/PUT/PATCH/DELETE) must send `X-CSRF-Token` equal to the `placeme_csrf` cookie (checked inside `get_current_auth`). `login`, `register` and `refresh` do not require CSRF.
-**Tenant context:** optional `X-Tenant-ID` header; otherwise the session's active tenant. Membership is verified against the database on every tenant-scoped request.
+**Request IDs (remediation):** a client-supplied `X-Request-ID` is accepted only if it matches `^[A-Za-z0-9._-]{1,64}$`; a missing, empty, oversized or malformed value is replaced by a server-generated UUID4. The resolved value is echoed in the `X-Request-ID` response header, in `request_id` of problem responses, in application logs and in `audit_logs.request_id`.
 
-| Method | Path | Auth / roles | Request | Success response | Errors (`error_code`) | Source |
-|---|---|---|---|---|---|---|
-| GET | `/health/live` | Public | — | `200 {status, service, environment}` | — | `app/api/health.py` |
-| GET | `/health/ready` | Public | — | `200 {status:"ready", service, environment, checks:{database:"ok"}}` | `503` same shape with `status:"not_ready"`, `checks.database:"unavailable"` | `app/api/health.py` |
-| GET | `/api/v1/tenants` | **Public** (lists all active colleges) | — | `200 [{id, slug, name}]` | — | `identity/router.py:168` |
-| POST | `/api/v1/auth/register` | Public; **creates a student membership + profile in the named tenant** (KI-03) | `{email, password, full_name, tenant_slug, roll_number?, department?="Computer Science", graduation_year?=2027}`; password 8–128 chars with upper, lower, digit | `201 AuthSessionOut` + cookies | `404 TENANT_NOT_FOUND`, `409 AUTH_EMAIL_EXISTS`, `422 VALIDATION_ERROR` | `identity/router.py:32`, `service.py:119` |
-| POST | `/api/v1/auth/login` | Public | `{email, password, tenant_slug?}` | `200 AuthSessionOut` + cookies | `401 AUTH_INVALID_CREDENTIALS`, `403 AUTH_ACCOUNT_DISABLED`, `403 AUTH_NO_MEMBERSHIP`, `403 AUTH_TENANT_FORBIDDEN` | `service.py:192` |
-| POST | `/api/v1/auth/refresh` | Refresh cookie | — | `200 AuthSessionOut` + rotated cookies | `401 AUTH_UNAUTHENTICATED`, `401 AUTH_SESSION_EXPIRED` | `service.py:252` |
-| POST | `/api/v1/auth/logout` | Authenticated + CSRF | — | `204` (cookies cleared, session revoked) | `401 …`, `403 AUTH_CSRF_INVALID` | `service.py:305` |
-| GET | `/api/v1/auth/me` | Authenticated | — | `200 AuthSessionOut` | `401 AUTH_UNAUTHENTICATED`, `401 AUTH_SESSION_EXPIRED` | `identity/router.py:113` |
-| POST | `/api/v1/auth/switch-tenant` | Authenticated + CSRF | `{tenant_id}` | `200 AuthSessionOut` + new cookies (old session revoked) | `403 AUTH_TENANT_FORBIDDEN`, `403 AUTH_CSRF_INVALID` | `service.py:326` |
-| GET | `/api/v1/students/me` | `student` | — | `200 StudentProfileOut` | `404 STUDENT_NOT_FOUND`, `403 AUTH_FORBIDDEN`, `403 AUTH_TENANT_FORBIDDEN`, `400 TENANT_CONTEXT_REQUIRED` | `students/router.py:17` |
-| GET | `/api/v1/students` | `tnp_admin`, `university_admin`, `assessor`, `recruiter` | — | `200 [StudentProfileOut]` (**unpaginated**) | `403 AUTH_FORBIDDEN` | `students/router.py:25` |
-| POST | `/api/v1/students` | `tnp_admin`, `university_admin` | `{user_id, roll_number, department, graduation_year}` | `201 StudentProfileOut` | `409 STUDENT_PROFILE_EXISTS`; **unhandled → 500** for unknown `user_id` or duplicate `roll_number` (KI-05) | `students/router.py:40` |
-| GET | `/api/v1/students/{student_id}` | all five roles; `student` limited to own profile | — | `200 StudentProfileOut` | `404 STUDENT_NOT_FOUND`, `403 AUTH_FORBIDDEN` | `students/router.py:49` |
+**Cookie auth:** `placeme_access` (JWT, HttpOnly), `placeme_refresh` (opaque, HttpOnly, path `/api/v1/auth`), `placeme_csrf` (readable). All **authenticated** mutating requests must send `X-CSRF-Token` equal to the `placeme_csrf` cookie. `login`, `register` and `refresh` do not require CSRF.
+
+**Tenant and role context (Phase 01, ADR-0012):** the server-side session stores the requested active tenant and role. Optional selector headers `X-Tenant-ID` (UUID) and `X-Active-Role` (role value) may override them per request. Selectors are never trusted: the caller's active memberships are re-read and verified on every tenant-scoped request.
+
+| Situation on a tenant-scoped endpoint | Response |
+|---|---|
+| No membership in the tenant (or tenant inactive) | `403 AUTH_TENANT_FORBIDDEN` |
+| Requested role not (or no longer) held | `403 AUTH_ROLE_FORBIDDEN` + `available_roles` |
+| Several roles held and none selected | `409 AUTH_ROLE_SELECTION_REQUIRED` + `available_roles` |
+| Exactly one role held, none selected | that role is used |
+| Malformed `X-Tenant-ID` / `X-Active-Role` | `400 INVALID_TENANT_HEADER` / `400 INVALID_ROLE_HEADER` |
+| No tenant selected at all | `400 TENANT_CONTEXT_REQUIRED` |
+
+| Method | Path | Auth / roles | Request | Success response | Errors (`error_code`) |
+|---|---|---|---|---|---|
+| GET | `/health/live` | Public | — | `200 {status, service, environment}` | — |
+| GET | `/health/ready` | Public | — | `200 {status:"ready", service, environment, checks:{database:"ok"}}` | `503` same shape, `status:"not_ready"` (DB down **or** DB login role refused as privileged) |
+| GET | `/api/v1/tenants` | Public | — | `200 [{slug, name}]` — **no UUIDs since Phase 01** | — |
+| POST | `/api/v1/auth/register` | Public; **disabled unless `ALLOW_PUBLIC_REGISTRATION=true`** | `{email, password, full_name, tenant_slug, roll_number?, department?, graduation_year?}` | `201 AuthSessionOut` + cookies (only when enabled) | `403 AUTH_REGISTRATION_DISABLED` (default; logged as the application event `auth.registration.rejected`, **not** written to `audit_logs`); when enabled: `404 TENANT_NOT_FOUND`, `409 AUTH_EMAIL_EXISTS`, `409 AUTH_REGISTRATION_CONFLICT`, `422` |
+| POST | `/api/v1/auth/login` | Public | `{email, password, tenant_slug?, role?}` | `200 AuthSessionOut` + cookies | `401 AUTH_INVALID_CREDENTIALS`, `403 AUTH_ACCOUNT_DISABLED`, `403 AUTH_NO_MEMBERSHIP`, `403 AUTH_TENANT_FORBIDDEN`, `403 AUTH_ROLE_FORBIDDEN`, **`429 AUTH_RATE_LIMITED`** + `Retry-After` (remediation; in-process, see below) |
+| POST | `/api/v1/auth/refresh` | Refresh cookie | — | `200 AuthSessionOut` + rotated cookies (keeps a still-valid role; auto-selects only if exactly one remains) | `401 AUTH_UNAUTHENTICATED`, `401 AUTH_SESSION_EXPIRED` |
+| POST | `/api/v1/auth/logout` | Authenticated + CSRF | — | `204` | `401 …`, `403 AUTH_CSRF_INVALID` |
+| GET | `/api/v1/auth/me` | Authenticated | — | `200 AuthSessionOut` (role and `is_active` from the DB) | `401 AUTH_UNAUTHENTICATED`, `401 AUTH_SESSION_EXPIRED` |
+| POST | `/api/v1/auth/switch-tenant` | Authenticated + CSRF | `{tenant_id, role?}` — same tenant allowed (role switch) | `200 AuthSessionOut` + new cookies (old session revoked) | `403 AUTH_TENANT_FORBIDDEN`, `403 AUTH_ROLE_FORBIDDEN`, `403 AUTH_CSRF_INVALID` |
+| GET | `/api/v1/students/me` | active role `student` | — | `200 StudentProfileOut` | `404 STUDENT_NOT_FOUND`, `403 AUTH_FORBIDDEN`, context errors above |
+| GET | `/api/v1/students` | `tnp_admin`, `university_admin`, `assessor`, `recruiter` | — | `200 [StudentProfileOut]` (**unpaginated**) | `403 AUTH_FORBIDDEN` |
+| POST | `/api/v1/students` | `tnp_admin`, `university_admin` | `{user_id, roll_number, department, graduation_year}` | `201 StudentProfileOut` (tenant from verified context) | `404 STUDENT_USER_NOT_FOUND` (unknown user **or** user in another college), `400 STUDENT_MEMBERSHIP_REQUIRED`, `409 STUDENT_PROFILE_EXISTS`, `409 STUDENT_ROLL_NUMBER_EXISTS`, `409 STUDENT_PROFILE_CONFLICT` |
+| GET | `/api/v1/students/{student_id}` | all five roles; `student` limited to own profile | — | `200 StudentProfileOut` | `404 STUDENT_NOT_FOUND`, `403 AUTH_FORBIDDEN` |
 
 **Schemas**
-- `AuthSessionOut` = `{user:{id,email,full_name,is_active}, active_tenant_id|null, active_role|null, memberships:[{tenant_id,tenant_slug,tenant_name,role,status}]}` (`identity/schemas.py`).
-- `StudentProfileOut` = `{id, tenant_id, user_id, roll_number, department, graduation_year}` (`students/schemas.py`).
+- `AuthSessionOut` = `{user:{id,email,full_name,is_active}, active_tenant_id|null, active_role|null, available_roles:[role], role_selection_required:bool, memberships:[{tenant_id,tenant_slug,tenant_name,role,status}]}` — `memberships` has one entry per (tenant, role); `active_role` is non-null only when it is still a valid membership.
+- `StudentProfileOut` = `{id, tenant_id, user_id, roll_number, department, graduation_year}`.
 - `role` ∈ `student | tnp_admin | recruiter | assessor | university_admin`.
 
-**Other error codes in use:** `AUTH_CSRF_INVALID` (403), `AUTH_FORBIDDEN` (403), `INVALID_TENANT_HEADER` (400), `HTTP_<status>` (framework errors), `INTERNAL_SERVER_ERROR` (500).
+**Login throttling (remediation, ADR-0015):** failed credential checks (`401 AUTH_INVALID_CREDENTIALS`) are counted per client IP and per email within a window (defaults: 900 s, 30 per IP, 10 per email). Once either limit is reached, login returns `429 AUTH_RATE_LIMITED` with a `Retry-After` header (seconds) for that IP/email — even with a correct password — without touching the database. Known and unknown emails behave identically. The limiter is per process (not shared across workers/instances) and uses the direct peer address. Successful logins are not counted. Refresh is not throttled.
+
+**Phase 01 contract changes (all backward-compatible except where noted):** added `role` to login and switch-tenant requests; added `available_roles` and `role_selection_required` to `AuthSessionOut`; `user.is_active` now reflects the DB; new error codes listed above; **breaking:** `GET /tenants` no longer returns `id`; **behavioural:** registration now returns 403 by default; multi-role users receive 409 until a role is selected. **Remediation (2026-12-06):** new `429 AUTH_RATE_LIMITED` on login; malformed `X-Request-ID` values are replaced instead of echoed; no change to paths or schemas (live OpenAPI still lists 13 operations).
 
 ### Differences between this contract's planned design and the implementation
 
 | Planned (§1–§3) | Actual |
 |---|---|
-| Roles `platform_admin`, `tenant_admin`, `verifier` | Not in code. Code has `tnp_admin`, `university_admin`, `assessor` (+ `student`, `recruiter`) |
+| Roles `platform_admin`, `tenant_admin`, `verifier` | Not in code. Code has `tnp_admin`, `university_admin`, `assessor` (+ `student`, `recruiter`), several per user per college |
 | `user.is_platform_admin` in login response | Not present |
 | Disabled account → `423 ACCOUNT_DISABLED` | `403 AUTH_ACCOUNT_DISABLED` |
 | `/health/ready` → `{status, database}` | `{status, service, environment, checks:{database}}` |
 | `/auth/refresh` → `{active_tenant_id, active_role}` | Full `AuthSessionOut` |
-| `GET /tenants` platform-admin only, paginated; `POST /tenants`, members endpoints | `GET /tenants` is **public** and unpaginated; no tenant/member management endpoints |
-| `POST /auth/register` not listed | Implemented (student self-registration) |
-| `PUT /students/me`, `PATCH …/academic-record`, CGPA/backlogs/headline fields | Not implemented; profile has only roll number, department, graduation year |
-| Pagination envelope `{items,total,limit,offset}` | Not used anywhere |
-| Error `type` as URL, `request_id` as `req_…` | `about:blank`, plain UUID |
-| Audit log, consent, GitHub, evidence, skills, job roles, gaps, learning, assessments, drives, recruiter, analytics, reports | **NOT IMPLEMENTED** (§3.5–§3.11) |
+| `GET /tenants` platform-admin only, paginated; `POST /tenants`, member endpoints | Public `[{slug, name}]`; no tenant/member management endpoints |
+| `PUT /students/me`, `PATCH …/academic-record`, CGPA/backlogs/headline | Not implemented |
+| Pagination envelope | Not used |
+| Error `type` as URL | `about:blank` |
+| Audit log API, consent, GitHub, evidence, skills, job roles, gaps, learning, assessments, drives, recruiter, analytics, reports | **NOT IMPLEMENTED** (audit log exists only as a database table, no API) |
 
 ---
 

@@ -28,7 +28,8 @@ interface AuthContextValue {
   login: (payload: LoginPayload) => Promise<AuthSession>;
   register: (payload: RegisterPayload) => Promise<AuthSession>;
   logout: () => Promise<void>;
-  changeTenant: (tenantId: string) => Promise<AuthSession>;
+  /** Switch active tenant and/or role (server-verified). */
+  changeTenant: (tenantId: string, role?: Role) => Promise<AuthSession>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -48,6 +49,17 @@ export function getRoleDashboardPath(role: Role | null | undefined): string {
     default:
       return "/login";
   }
+}
+
+/** Where an authenticated session should land: role picker first if a role must be chosen. */
+export function getLandingPath(session: AuthSession | null | undefined): string {
+  if (!session) {
+    return "/login";
+  }
+  if (session.role_selection_required || !session.active_role) {
+    return session.available_roles.length > 0 ? "/select-role" : "/unauthorized";
+  }
+  return getRoleDashboardPath(session.active_role);
 }
 
 export function formatRoleLabel(role: Role | null | undefined): string {
@@ -126,8 +138,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const changeTenant = useCallback(async (tenantId: string) => {
-    const next = await switchTenant(tenantId);
+  const changeTenant = useCallback(async (tenantId: string, role?: Role) => {
+    const next = await switchTenant(tenantId, role);
     setSession(next);
     setStatus("authenticated");
     return next;

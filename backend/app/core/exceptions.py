@@ -25,6 +25,8 @@ class AppError(Exception):
         detail: str,
         error_code: str,
         error_type: str = "about:blank",
+        extensions: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(detail)
         self.status_code = status_code
@@ -32,6 +34,8 @@ class AppError(Exception):
         self.detail = detail
         self.error_code = error_code
         self.error_type = error_type
+        self.extensions = extensions
+        self.headers = headers
 
 
 def _problem_response(
@@ -43,8 +47,11 @@ def _problem_response(
     error_code: str,
     error_type: str = "about:blank",
     errors: list[dict[str, object]] | None = None,
+    extensions: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     body: dict[str, object] = {
+        **(extensions or {}),
         "type": error_type,
         "title": title,
         "status": status_code,
@@ -55,7 +62,9 @@ def _problem_response(
     }
     if errors is not None:
         body["errors"] = errors
-    return JSONResponse(status_code=status_code, content=body, media_type=PROBLEM_MEDIA_TYPE)
+    return JSONResponse(
+        status_code=status_code, content=body, media_type=PROBLEM_MEDIA_TYPE, headers=headers
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -70,6 +79,8 @@ def register_exception_handlers(app: FastAPI) -> None:
             detail=exc.detail,
             error_code=exc.error_code,
             error_type=exc.error_type,
+            extensions=exc.extensions,
+            headers=exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)
@@ -105,7 +116,8 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled server exception: %s", exc)
+        # Class name only: exception text can embed SQL or driver details.
+        logger.error("Unhandled server exception: %s", exc.__class__.__name__, exc_info=exc)
         return _problem_response(
             request=request,
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

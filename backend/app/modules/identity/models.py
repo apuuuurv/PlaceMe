@@ -100,6 +100,13 @@ class RefreshSession(UUIDPrimaryKeyMixin, Base):
     """Server-side rotating refresh session for HttpOnly cookie auth."""
 
     __tablename__ = "refresh_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "active_role IS NULL OR active_role IN "
+            "('student', 'tnp_admin', 'recruiter', 'assessor', 'university_admin')",
+            name="valid_active_role",
+        ),
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -112,6 +119,9 @@ class RefreshSession(UUIDPrimaryKeyMixin, Base):
         ForeignKey("tenants.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # Requested active role for active_tenant_id. Re-verified against
+    # tenant_memberships on every request; NULL means "not yet selected".
+    active_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

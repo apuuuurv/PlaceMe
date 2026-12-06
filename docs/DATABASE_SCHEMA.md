@@ -1,8 +1,9 @@
 # PlaceME — Database Schema & Entity Relationship Plan
 
 > ## ⚠ STATUS (reconciled in Phase 00, 2026-12-05)
-> This document combines the **real schema (§0)** with the original **planned design (§1–§5)**. Only **5 application tables** exist (plus `alembic_version`). Every table not listed in §0 is **PLANNED — NOT IMPLEMENTED**. The migrations in `backend/alembic/versions/` and the live database outrank this document ([ENGINEERING_CONTRACTS.md §1](ENGINEERING_CONTRACTS.md)).
-> **Unresolved critical finding (KI-01/KI-02):** RLS policies exist, but the application connects as a superuser with `BYPASSRLS`, so they are **not enforced at runtime**. Fix planned for Phase 01 ([ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md)).
+> This document combines the **real schema (§0)** with the original **planned design (§1–§5)**. Only **6 application tables** exist (plus `alembic_version`). Every table not listed in §0 is **PLANNED — NOT IMPLEMENTED**. The migrations in `backend/alembic/versions/` and the live database outrank this document ([ENGINEERING_CONTRACTS.md §1](ENGINEERING_CONTRACTS.md)).
+> **Phase 01 (2026-12-05):** the earlier critical finding (KI-01/KI-02 — application connected as a superuser, so RLS was bypassed) is **resolved**: the API now runs as the non-superuser role `placeme_app` and RLS is enforced ([ADR-0006](decisions/ADR-0006-separate-runtime-and-migration-db-roles.md), [ADR-0011](decisions/ADR-0011-table-classification-and-preauth-lookups.md)).
+> **Phase 01 remediation (2026-12-06):** migration `0005` fixes the ineffective function default-privilege revoke and restricts runtime membership inserts to students; the audit integrity claim is corrected to "append-only against the runtime role" ([PHASES/PHASE_01_REMEDIATION.md](PHASES/PHASE_01_REMEDIATION.md)).
 
 > **Database Engine:** PostgreSQL 16  
 > **ORM / Migration Tool:** SQLAlchemy 2.x + Alembic (strictly migration-driven; no `create_all()` at runtime)  
@@ -10,52 +11,110 @@
 
 ---
 
-## 0. Implemented schema (verified 2026-12-05 from migrations and the live database)
+## 0. Implemented schema (verified 2026-12-06, Phase 01 remediation)
 
-Alembic head: **`0003_rls_app_role`**. Models: `identity/models.py`, `students/models.py`. Naming convention: `ix_/uq_/ck_/fk_/pk_` (`core/database.py`). All PKs are UUID (`gen_random_uuid()`); all timestamps `TIMESTAMPTZ`.
+Alembic head: **`0005_default_acl_member_insert`** (single head). Models: `identity/models.py`, `students/models.py`, `audit/models.py`. Naming convention `ix_/uq_/ck_/fk_/pk_` (`core/database.py`). All PKs are UUID; timestamps `TIMESTAMPTZ`. Verified on the dev database (migrated in place) and on fresh disposable databases (`alembic check`: no model drift).
 
 | Migration | Content |
 |---|---|
 | `0001_initial_baseline` | Empty baseline |
-| `0002_identity_and_tenant_rls` | Creates the 5 tables below; enables + forces RLS and creates one policy each on `tenant_memberships` and `student_profiles` |
-| `0003_rls_app_role` | Creates role `placeme_app` (`NOLOGIN NOSUPERUSER`), `GRANT USAGE ON SCHEMA public`, `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES` (existing tables only) |
+| `0002_identity_and_tenant_rls` | `tenants`, `users`, `tenant_memberships`, `refresh_sessions`, `student_profiles`; RLS (enable + force) on memberships and profiles |
+| `0003_rls_app_role` | *(historical)* `placeme_app` NOLOGIN role; blanket CRUD grants — superseded by 0004 |
+| `0004_role_separation_rls_audit` | Least-privilege runtime grants; membership policies split by command; RLS on `users` (self) and `refresh_sessions` (owner); `SECURITY DEFINER` pre-auth lookups; `refresh_sessions.active_role`; `audit_logs` + append-only triggers; a schema-scoped default-privilege statement that turned out to be **ineffective** (see 0005). **Requires** roles from `scripts/db/provision_roles.sh` and runs only as `placeme_owner` |
+| `0005_default_acl_member_insert` | *(Phase 01 remediation)* **Global** `ALTER DEFAULT PRIVILEGES FOR ROLE placeme_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` (the 0004 `IN SCHEMA public` form cannot revoke a global default, so nothing had been recorded); replaces `tenant_memberships_insert` with `tenant_memberships_insert_runtime_student` (`placeme_app`: student, own user, own tenant only) and `tenant_memberships_insert_provisioning` (`placeme_owner`). Runs only as `placeme_owner`. Downgrade restores the 0004 policy and the built-in default |
 
-| Table | Columns (actual) | Constraints / indexes | RLS |
-|---|---|---|---|
-| `tenants` | `id`, `slug` varchar(64), `name` varchar(200), `status` varchar(24) default `'active'`, `created_at`, `updated_at` | PK; unique index on `slug`. **No** `settings` column. `status` not constrained | No |
-| `users` | `id`, `email` varchar(320), `password_hash` text, `full_name` varchar(200), `is_active` bool default true, `created_at`, `updated_at` | PK; unique index on `email`. **No** `is_platform_admin` | No |
-| `tenant_memberships` | `id`, `tenant_id` (FK `tenants` RESTRICT), `user_id` (FK `users` CASCADE), `role` varchar(32), `status` varchar(24) default `'active'`, `created_at`, `updated_at` | `UNIQUE(tenant_id,user_id,role)`; `CHECK role IN ('student','tnp_admin','recruiter','assessor','university_admin')`; indexes on `tenant_id`, `user_id`. **No** `organization_id`; `status` unconstrained | **Yes** (enabled + forced) |
-| `refresh_sessions` | `id`, `user_id` (FK CASCADE), `active_tenant_id` (FK `tenants` SET NULL, nullable), `token_hash` varchar(128), `expires_at`, `revoked_at`, `created_at` | PK; `UNIQUE(token_hash)`; index on `user_id`. **No** `user_agent`/`ip_address` | No |
-| `student_profiles` | `id`, `tenant_id` (FK RESTRICT), `user_id` (FK CASCADE), `roll_number` varchar(64), `department` varchar(100), `graduation_year` int, `created_at`, `updated_at` | `UNIQUE(tenant_id,id)`, `UNIQUE(tenant_id,user_id)`, `UNIQUE(tenant_id,roll_number)`; indexes on `tenant_id`, `user_id`. **No** `degree_program`, `cgpa`, `active_backlogs`, `headline`, `target_role_ids`, `fairness_cohort_key`; no range check on `graduation_year` (only the API validates 2020–2035) | **Yes** (enabled + forced) |
-| `alembic_version` | Alembic bookkeeping | — | No |
+### Database roles (ADR-0006)
 
-**RLS policies (actual)**
+| Role | LOGIN | SUPERUSER | BYPASSRLS | Owns | Used by |
+|---|---|---|---|---|---|
+| `POSTGRES_USER` (dev: `placeme`) | yes | yes | yes | database | provisioning/administration only |
+| `placeme_owner` | no | no | no | all tables + functions in `public` | migrations (via SET ROLE) |
+| `placeme_migrator` | yes | no | no | nothing | Alembic, seed — credential only in the one-shot `migrate` Compose service; member of owner `WITH INHERIT FALSE, SET TRUE` |
+| `placeme_app` | yes | no | no | nothing | **FastAPI** (member of no role; NOINHERIT) |
 
-- `tenant_memberships_isolation` (ALL): visible/writable when `tenant_id = NULLIF(current_setting('app.current_tenant_id', true),'')::uuid` **OR** `user_id = NULLIF(current_setting('app.current_user_id', true),'')::uuid`.
-- `student_profiles_tenant_isolation` (ALL): `tenant_id = NULLIF(current_setting('app.current_tenant_id', true),'')::uuid` for both `USING` and `WITH CHECK`.
-- Both policies apply to role `public` (all roles) but **superusers and `BYPASSRLS` roles are exempt** regardless of `FORCE`.
-- The app binds `app.current_user_id` and `app.current_tenant_id` per transaction via `set_config(..., true)` (`identity/repository.py:13-26`).
+### Tables, classification and runtime grants (ADR-0011)
 
-**Database roles (live, 2026-12-05)**
-
-| Role | Superuser | BYPASSRLS | Can log in | Used by |
+| Table | Class | Key columns / constraints | RLS | `placeme_app` grants |
 |---|---|---|---|---|
-| `placeme` (value of `POSTGRES_USER`) | **yes** | **yes** | yes | **The application, Alembic and the seed script** |
-| `placeme_app` | no | no | **no** | Only tests, via `SET LOCAL ROLE` |
+| `tenants` | Global tenant directory | `slug` unique, `name`, `status` | No | SELECT |
+| `users` | Global identity | `email` unique, `password_hash`, `full_name`, `is_active` | ENABLE (no FORCE) — self only | SELECT, INSERT |
+| `tenant_memberships` | Tenant-owned | `UNIQUE(tenant_id,user_id,role)`; role CHECK (5 roles); `status` | ENABLE + FORCE | SELECT, INSERT |
+| `refresh_sessions` | User-owned session data | `token_hash` unique, `expires_at`, `revoked_at`, `active_tenant_id`, **`active_role`** (CHECK role set or NULL) | ENABLE (no FORCE) — owner only | SELECT, INSERT, UPDATE |
+| `student_profiles` | Tenant-owned | `UNIQUE(tenant_id,id)`, `UNIQUE(tenant_id,user_id)`, `UNIQUE(tenant_id,roll_number)` | ENABLE + FORCE | SELECT, INSERT |
+| `audit_logs` | Tenant- or user-scoped, append-only | see below | ENABLE + FORCE | **INSERT only** |
+| `alembic_version` | Migration metadata | — | No | none |
 
-`placeme_app` holds `SELECT/INSERT/UPDATE/DELETE` on all six existing tables (including `alembic_version`); no default privileges exist for future tables.
+No `DELETE`, `TRUNCATE`, `REFERENCES` or `TRIGGER` privilege is granted to the runtime role on any table; it has no `CREATE` on schema `public`. Tables get **no default grants** — each migration grants explicitly (enforced by `tests/test_db_roles.py::test_runtime_privilege_matrix`). Functions: since `0005` a **global** default ACL (`pg_default_acl`: `placeme_owner`, namespace 0, `{placeme_owner=X/placeme_owner}`) means new `placeme_owner` functions are executable only by their owner until a migration grants `EXECUTE` explicitly (`test_new_owner_function_is_not_executable_by_runtime_role`). Existing functions keep explicit ACLs: `auth_lookup_user_credentials` / `auth_lookup_refresh_session` → owner + `placeme_app`; `audit_logs_block_mutation` → owner only.
 
-**Verified behaviour (throwaway database, 2026-12-05):** as `placeme_app`, with no tenant context both RLS tables return 0 rows (fail-closed); with a tenant context only that tenant's rows are visible; context does not persist after the transaction. As the superuser login, all tenants' rows are visible regardless of context.
+### RLS policies
 
-**Not implemented vs. design principles (§1)**
+Context values: `ctx_tenant = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`, `ctx_user = NULLIF(current_setting('app.current_user_id', true), '')::uuid` (set per transaction with `set_config(..., true)`; every pool check-in also runs `RESET` on both settings — `core/database.py::_install_context_reset`).
+
+**Scope of this protection.** RLS here stops unscoped queries and forgotten tenant filters in application code. It does **not** stop arbitrary SQL executed as `placeme_app` (e.g. via SQL injection or a compromised API process), because that role can call `set_config` itself (KI-24). The second independent review demonstrated the impact on a disposable DB: such SQL can insert a `refresh_sessions` row for any user and redeem it via `POST /api/v1/auth/refresh` (account takeover, including a T&P Admin), create users/student memberships/profiles in other tenants, and enumerate all user emails and password hashes (KI-28). Precondition: arbitrary SQL as `placeme_app` or a compromised API process; no SQL-injection surface was found in the inspected code. Planned hardening: KI-32. Mitigations: all SQL is parameterised; the API holds only the runtime credential (no migrator/admin credential); runtime grants are minimal; `placeme_app` can insert only student memberships.
+
+| Table | Policy | Command | Rule |
+|---|---|---|---|
+| `tenant_memberships` | `tenant_memberships_select` | SELECT | `tenant_id = ctx_tenant OR user_id = ctx_user` |
+| | `tenant_memberships_insert_runtime_student` *(0005)* | INSERT, role `placeme_app` | `tenant_id = ctx_tenant AND user_id = ctx_user AND role = 'student'` |
+| | `tenant_memberships_insert_provisioning` *(0005)* | INSERT, role `placeme_owner` | `tenant_id = ctx_tenant` (trusted tooling: seed, future admin provisioning) |
+| | `tenant_memberships_update` | UPDATE | `tenant_id = ctx_tenant` (USING + CHECK) |
+| `student_profiles` | `student_profiles_tenant_isolation` | ALL | `tenant_id = ctx_tenant` |
+| `users` | `users_self_select` / `_insert` / `_update` | SELECT / INSERT / UPDATE | `id = ctx_user` |
+| `refresh_sessions` | `refresh_sessions_owner` | ALL | `user_id = ctx_user` |
+| `audit_logs` | `audit_logs_insert` | INSERT | `(tenant_id IS NULL OR tenant_id = ctx_tenant) AND (actor_user_id IS NULL OR actor_user_id = ctx_user)` |
+| | `audit_logs_owner_read` | SELECT, role `placeme_owner` | `true` |
+
+**Pre-authentication functions** (`SECURITY DEFINER`, owner `placeme_owner`, `search_path = pg_catalog, pg_temp`, EXECUTE only for `placeme_app`):
+`auth_lookup_user_credentials(p_email text) → (user_id, password_hash, is_active)` and `auth_lookup_refresh_session(p_token_hash text) → (session_id, user_id)`. `users` and `refresh_sessions` are not FORCEd so these owner-defined functions can read them. Both are exact-match lookups (no pattern matching; `test_credential_lookup_is_exact_match_only`).
+
+**Residual risk (review T9, KI-28):** `auth_lookup_user_credentials` returns the Argon2id hash for any *known* email to the runtime role, because password verification happens in the API (Argon2id is not available inside PostgreSQL). Its access cannot be narrowed further without moving verification into the database or adding a separate credential service. ~~Consequently anyone able to run arbitrary SQL as `placeme_app` can obtain the hash of an account whose email they know (not enumerate accounts).~~ **Corrected 2026-12-06 (second independent review):** the function is not the limiting factor. Arbitrary SQL as `placeme_app` (precondition: SQL execution as the shared runtime role or a compromised API process) can forge tenant context to list `tenant_memberships`, then forge user context to `SELECT` every `users` row — **enumerating all emails and Argon2id hashes without knowing any email** (all 1,067 in the reviewer's disposable DB). The function itself remains restricted to its intended callers. This is an architectural boundary limitation, not resolved (KI-28). Hashes are never returned by the API and did not appear in logs on any tested path (`hide_parameters=True` on engines; regression `test_password_hash_never_appears_in_responses_or_logs`). PostgreSQL's own error text can still quote an offending value (e.g. a duplicate-key `DETAIL`), so `hide_parameters` is a mitigation, not a guarantee.
+
+**Verified behaviour on the runtime connection (`placeme_app`, password login, no SET ROLE):** no context ⇒ 0 rows in every RLS table; tenant context ⇒ only that tenant's rows; inserting another tenant's row ⇒ `new row violates row-level security policy`; `SELECT/UPDATE/DELETE` on `audit_logs` and `UPDATE` on `student_profiles` ⇒ `permission denied`; context cleared after rollback/commit and on pooled-connection reuse, **including a session-level value** set with `set_config(..., false)`; a runtime insert of a `tnp_admin`/`assessor`/`recruiter`/`university_admin` membership is rejected by RLS even with a fully forged context (`42501`).
+
+### `audit_logs` (ADR-0014)
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID PK | |
+| `tenant_id` | UUID NULL → `tenants` (RESTRICT) | NULL for user/system-level events |
+| `actor_user_id` | UUID NULL → `users` (RESTRICT) | NULL for unauthenticated events |
+| `event_type` | varchar(64) | CHECK `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$` |
+| `entity_type`, `entity_id` | varchar(64), UUID, NULL | affected entity |
+| `request_id` | varchar(64) NULL | caller's `X-Request-ID` only if it matches `^[A-Za-z0-9._-]{1,64}$`, otherwise a server-generated UUID |
+| `metadata` | JSONB NOT NULL default `{}` | CHECK object, ≤ 4096 bytes; sanitised by the writer |
+| `created_at` | timestamptz default `now()` | |
+
+Indexes: `(tenant_id, created_at)`, `(actor_user_id, created_at)`, `(event_type, created_at)`. Triggers `audit_logs_no_update_delete` (row) and `audit_logs_no_truncate` (statement) raise `audit_logs is append-only`.
+
+**Integrity claim (corrected in the remediation):** audit records are **append-only against the normal application runtime role** — `placeme_app` has INSERT only and cannot update, delete or truncate rows. They are **not immutable**: `placeme_owner` (i.e. anyone holding the migrator credential) can disable the triggers, alter RLS or drop the table, and a PostgreSQL superuser bypasses triggers and RLS entirely. Resistance to privileged tampering requires external WORM storage or cryptographic anchoring (deferred, KI-27).
+
+**Event catalogue (Phase 01)**
+
+| `event_type` | tenant_id | actor | metadata |
+|---|---|---|---|
+| `auth.login.succeeded` | active tenant | user | `active_role`, `role_selection_required` |
+| `auth.login.failed` | NULL | NULL (unknown/bad password) or user (disabled / no membership) | `reason` |
+| `auth.logout` | NULL | user | — (entity = session) |
+| `auth.context.switched` | target tenant | user | `from_tenant_id`, `from_role`, `to_role`, `role_selection_required` |
+| `auth.registration.succeeded` | tenant | new user | — |
+| `membership.created` | tenant | new user | `role`, `source`, `user_id` |
+| `student_profile.created` | tenant | staff user | `student_user_id`, `actor_role` |
+
+`auth.registration.rejected` was an audit event until the remediation; it is now an **application-log event** (structured JSON, `event` + `data: {reason, tenant_slug}`) because every rejected anonymous request created a row (300 requests → 300 rows in the review). Rows written before the change remain in `audit_logs` (append-only). Throttled logins are logged as `auth.login.rate_limited` and are not audited. 7 audit event types are current.
+
+### Live dev data after Phase 01
+
+Original demo data preserved (2 tenants, 6 users, 2 profiles). The seed added one multi-role account (`multirole@northbridge.demo`: `tnp_admin` + `assessor`) → 7 users, 8 memberships. Remediation (2026-12-06): migrated `0004 → 0005` in place via the `migrate` service; no rows removed; the 7 demo accounts' password hashes were reset to the local `DEMO_SEED_PASSWORD` (`seed_demo --reset-passwords`), so the formerly published demo password no longer works.
+
+### Not implemented vs. design principles (§1)
 
 | Principle | Actual |
 |---|---|
-| Tenant-owned tables carry `tenant_id` | True for the two tenant-owned tables |
-| Composite `(tenant_id, id)` foreign keys | Only a `UNIQUE(tenant_id,id)` on `student_profiles`; no child tables use it yet |
-| RLS on tenant-owned tables | Policies yes; **runtime enforcement no** (KI-01) |
-| Explicit audited bypass role/function for platform ops | Not implemented |
-| Immutability of audit/evaluation tables | No such tables exist |
+| Tenant-owned tables carry `tenant_id` | Yes |
+| Composite `(tenant_id, id)` foreign keys | Not yet needed (no child tables); `UNIQUE(tenant_id,id)` ready on `student_profiles` |
+| RLS on tenant-owned tables | **Yes, runtime-enforced since Phase 01** |
+| Explicit audited bypass role/function for platform ops | Only the two narrow pre-auth lookup functions |
+| Immutability of audit tables | `audit_logs` append-only **against the runtime role** (grants + RLS + triggers); not immutable against `placeme_owner`/superuser (KI-27) |
 
 ---
 
@@ -71,7 +130,7 @@ Alembic head: **`0003_rls_app_role`**. Models: `identity/models.py`, `students/m
    - Standard policies check `tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid`.
    - Platform-level operations use an explicit, audited bypass role/function rather than disabling RLS globally.
 4. **Immutability & Snapshots:**
-   - `eligibility_rule_versions`, `eligibility_evaluations`, `audit_logs`, and `assessment_attempts` (once submitted) are append-only/immutable to preserve placement auditability.
+   - `eligibility_rule_versions`, `eligibility_evaluations`, `audit_logs`, and `assessment_attempts` (once submitted) are append-only for the runtime role (true immutability against privileged database users needs external WORM/anchoring — see §0) to preserve placement auditability.
 5. **Standard Timestamps:** All mutable tables carry `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` and `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`.
 
 ---

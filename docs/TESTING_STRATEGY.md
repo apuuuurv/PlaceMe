@@ -1,120 +1,127 @@
 # PlaceME — Testing Strategy
 
-> **Last verified:** 2026-12-05 (commit `f001d06`).
-> Every command below is tagged **RUN** (executed and result recorded, with date) or **RECOMMENDED** (not yet run / not yet automated). Do not upgrade a tag without running the command and recording the result.
+> **Last verified:** 2026-12-06, Phase 01 remediation (branch `mehul`, uncommitted).
+> Every command is tagged **RUN** (executed, result recorded with date) or **RECOMMENDED** (not yet run / not automated). Do not upgrade a tag without running the command and recording the result. The Phase 00 version of this file is preserved in commit `af04625`.
 > Governing rules: [ENGINEERING_CONTRACTS.md §9](ENGINEERING_CONTRACTS.md).
 
 ## 1. Safety rules (read before running anything)
 
-1. **Never run database-writing tests against your local dev/demo database.** The integration test `test_full_auth_rbac_and_cross_tenant_rls_isolation` (enabled by `RUN_LIVE_DB_TESTS=1`) creates tenants, users, memberships and profiles and **does not delete them** (KI-11). `README.md`'s historical test command pointed it at the compose database; use the throwaway-DB procedure in §4.
-2. Never run `docker compose down -v`, `DROP DATABASE`, `TRUNCATE`, or Alembic `downgrade` against the dev database without an explicit decision and a backup.
-3. Read-only inspection of the dev DB (`SELECT`, `\d`, `pg_roles`) is fine.
-4. Never print `.env` values or put secrets in test files; use throwaway generated passwords.
-5. Tests that claim tenant isolation must run **as the runtime role** (EC-TST-2) — **not yet possible** until Phase 01 (KI-01); today's DB-level isolation test uses `SET LOCAL ROLE placeme_app` from a superuser connection, which validates the policy only.
+1. **Never run database-writing tests against your local dev/demo database.** Live-DB tests create tenants, users, sessions and audit rows and do not delete them. Use the disposable-database procedure in §4.
+2. **Guard (since Phase 01):** with `RUN_LIVE_DB_TESTS=1`, `tests/conftest.py` aborts the whole session if `DATABASE_URL` or `MIGRATION_DATABASE_URL` targets a protected database name (default `placeme`; override with `PLACEME_PROTECTED_DATABASES`). **RUN** 2026-12-05 with an unreachable host and database `placeme` → session refused before any test.
+3. Never run `docker compose down -v`, `DROP DATABASE`, `TRUNCATE`, or `alembic downgrade` against the dev database without an explicit decision and a backup. Adversarial tests (audit deletion as owner/superuser, trigger disabling, privilege escalation, forged context, deliberately failing pool resets) run **only** on a disposable database.
+4. Read-only inspection of the dev DB (`SELECT`, `pg_roles`, `pg_policies`, `pg_stat_activity`) is fine.
+5. Never print `.env` values; generate throwaway passwords for test databases.
+6. Tenant-isolation tests must use the **runtime role's own credentials** (`DATABASE_URL` → `placeme_app`), not `SET ROLE` from a superuser (EC-TST-2). Fixtures are created through the owner engine (`placeme_migrator` → `placeme_owner`), which is still bound by FORCE RLS.
+7. **No silent skips (since the remediation):** with `RUN_LIVE_DB_TESTS=1` any skipped test turns the session result into a failure (exit 1, listed under "live-DB run must not skip tests"), so `TEST_ADMIN_DATABASE_URL` (the *disposable* server's superuser) is required for live runs. **RUN** 2026-12-06: live run without it → 21 passed, 2 skipped, exit 1.
 
-## 2. Test inventory (2026-12-05)
+## 2. Test inventory (Phase 01 + remediation, 2026-12-06)
 
-| Suite | Location | Count | Notes |
+| File | Tests | Needs live DB | Covers |
 |---|---|---|---|
-| Backend unit | `backend/tests/test_auth_tenancy.py` | 7 (hashing, 4 password-policy cases, token round trip, unauthenticated 401) | No DB needed (settings require env vars; `conftest.py` sets defaults) |
-| Backend DB integration | same file | 1 long scenario | Registration, login, RBAC, cross-tenant 404/403, CSRF, logout/replay, expiry, `SET LOCAL ROLE placeme_app` RLS check. Requires `RUN_LIVE_DB_TESTS=1` + migrated DB |
-| Backend health/config | `backend/tests/test_health.py` | 7 | Liveness, readiness 200/503, RFC 7807 404, settings assembly/validation, and a live-PostgreSQL readiness check |
-| Frontend | `frontend/src/App.test.tsx` | 4 | Route guards, login error, role blocking, session + logout (fetch mocked) |
+| `test_health.py` | 25 | 1 of 25 | liveness, readiness 200/503, RFC 7807 404, settings; **tooling settings need no JWT/runtime URL but the API refuses to start without them; published JWT placeholders refused; valid request IDs echoed; missing/empty/oversized/invalid-character/non-ASCII request IDs replaced by a UUID** |
+| `test_auth_tenancy.py` | 8 | 1 | hashing, password policy, JWT expiry, 401s; regression scenario (register-when-enabled, login, RBAC, cross-tenant 404/403, CSRF, logout replay, expiry, runtime-role RLS) |
+| `test_db_roles.py` | 23 | yes | role attributes, runtime connection identity (`current_user`, `application_name`), FastAPI engine identity, no memberships/ownership for `placeme_app`, migrator SET-only membership, **exact privilege matrix**, 7 forbidden admin operations **each asserting SQLSTATE `42501` and the specific message**, Alembic as migrator (**single head `0005`**), Alembic refuses without migration URL, **superuser refused by guard**, app with superuser URL serves no data (503/500); **remediation:** global default function ACL recorded, **new owner function not executable by `placeme_app`/PUBLIC (42501)**, required auth functions keep explicit grants, **owner engine stays `placeme_owner` after rollback + reuse (pool size 1)**, runtime engine never assumes owner, engines hide bound parameters |
+| `test_rls_runtime.py` | 22 | yes | own-tenant visibility, missing context fails closed (4 tables), cross-tenant INSERT rejected, cross-tenant UPDATE matches 0 rows (owner, FORCE RLS), runtime has no UPDATE on profiles, membership writes need tenant context, user context sees only self, refresh sessions user-scoped, rollback clears context, **pooled connection reuse does not leak context**, definer lookups narrow, migrator cannot execute lookups; **remediation:** session-level context (`set_config(..., false)`) cleared on pool check-in (same `pg_backend_pid`, next transaction sees 0 rows), failed reset discards the connection, runtime cannot insert `tnp_admin`/`assessor`/`recruiter`/`university_admin` memberships even with a forged context, student membership needs matching user context, owner provisioning still works, credential lookup exact-match only, lookup function definition/ACL locked down |
+| `test_multi_role.py` | 10 | yes | single role auto-select, multi-role 409 + `available_roles`, explicit selection + `require_roles`, login with role, invalid role/header, **revocation immediate**, full revocation, tenant switching changes role and data scope, foreign tenant denied, `/me` reflects DB (`is_active`) |
+| `test_registration.py` | 6 | yes | flag default, disabled registration creates nothing and **adds no audit row**, arbitrary slug rejected, enabled path (isolated), seed idempotent + demo/multi-role accounts authenticate (with an explicit `DEMO_SEED_PASSWORD`), **`--reset-passwords` replaces the old demo password** |
+| `test_phase01_remediation.py` | 13 | 10 of 13 | limiter unit tests (limit + expiry, bounded memory, no plaintext emails); **40 rejected registrations → 0 new audit rows, 40 log events, no password/email in logs**; per-email limit → 429 + `Retry-After`, no audit row while throttled, other accounts unaffected, success after expiry; identical behaviour for known/unknown emails; per-IP limit across emails + expiry; successful logins not throttled; invalid request IDs never stored in `audit_logs` (×4); **password hash never in responses or logs** |
+| `test_seed_config.py` | 9 | no | `DEMO_SEED_PASSWORD` required; published/`CHANGE_ME` placeholders, short and weak values refused without echoing the value; no hardcoded password in the seed source |
+| `test_student_integrity.py` | 8 | yes | valid create + audit, unknown user 404, other-tenant user 404, no student membership 400, duplicate profile/roll 409, student cannot read another student, recruiter/student cannot create, **forced-race IntegrityError rolls back the whole unit of work** |
+| `test_audit.py` | 8 | 6 | metadata sanitiser (unit ×2), login/logout attribution + request id + no secrets, failed login without identity, tenant switch event, runtime INSERT-only + scope + actor spoofing rejected, owner cannot alter (RLS) / truncate (trigger), **superuser DELETE stopped by the trigger while it is enabled** (owner/superuser can still disable triggers — append-only against the runtime role, not immutable) |
+| **Backend total** | **132** | | |
+| `frontend/src/App.test.tsx` | 8 | — | route guards, login error, role blocking, logout, **role picker**, **tenant switch navigates to new role**, **switch error shown**, **registration hidden by default** |
+| `frontend/src/lib/api-client.test.ts` | 3 | — | 401 → single refresh → retry; no loop when refresh fails; auth endpoints never retried |
+| **Frontend total** | **11** | | |
 
-Total: **15 backend** (collected 15 in Phase 00) and **4 frontend**.
-
-**Not covered today:** refresh rotation, tenant switching, multi-role membership, student-create error paths, rate limiting, migrations up/down, runtime-role isolation, E2E, browser tests.
-
-## 3. Standard commands
-
-All backend commands run inside the compose backend container (binaries are on `PATH` in the image; `uv run <cmd>` also works as documented in the README).
+## 3. Standard commands and latest results
 
 | Check | Command | Status |
 |---|---|---|
-| Backend lint | `docker compose exec -T backend ruff check --no-cache .` | **RUN** 2026-12-05 — all checks passed |
-| Backend format | `docker compose exec -T backend ruff format --no-cache --check .` | **RUN** 2026-12-05 — 36 files formatted |
-| Backend tests (DB-free subset) | `docker compose exec -T backend pytest -p no:cacheprovider` | RECOMMENDED — the DB integration test is skipped without `RUN_LIVE_DB_TESTS=1`; health live-DB test needs reachable DB |
-| Backend tests (full) | see §4 | **RUN** 2026-12-05 on throwaway DB — **15 passed** |
-| Backend type check | *(none configured — `mypy` is mentioned in `DEVELOPMENT_GUIDE.md` but not in `pyproject.toml`)* | NOT CONFIGURED |
-| Frontend lint | `docker compose exec -T frontend npx eslint . --no-cache` (or `npm --prefix frontend run lint`) | **RUN** 2026-12-05 — 0 errors, 4 `react-refresh/only-export-components` warnings |
-| Frontend types | `docker compose exec -T frontend npx tsc --noEmit` | **RUN** 2026-12-05 — clean |
-| Frontend tests | `docker compose exec -T frontend npx vitest run` | **RUN** 2026-12-05 — 4 passed |
-| Frontend build | `docker compose exec -T frontend npx vite build --outDir /tmp/audit-dist --emptyOutDir` | **RUN** 2026-12-05 — success (236 kB JS). Note: `npm run build` runs `tsc -b` and writes `frontend/dist` (gitignored) |
-| Smoke check | `./scripts/smoke_check.sh` (needs `curl`) | RECOMMENDED — equivalent probes were run by Python on 2026-12-05 (all expected status codes) |
-| Compose validity | `docker compose config -q` | **RUN** by the project owner prior to Phase 00 (reported) — not re-run in the audit |
+| Backend lint / format | `docker compose exec -T backend ruff check .` · `ruff format --check .` | **RUN** 2026-12-06 — All checks passed · 50 files already formatted |
+| Backend full suite | §4 procedure | **RUN** 2026-12-06 — **132 passed**, 0 failed, 0 skipped (admin-refusal tests enabled) |
+| Backend without DB | §4 `run` helper with `RUN_LIVE_DB_TESTS` unset | **RUN** 2026-12-06 — 45 passed, 87 skipped |
+| Regression-strength check | the new tests re-run against deliberately broken copies of the code (in a temp dir inside the container) and against the disposable DB downgraded to `0004` | **RUN** 2026-12-06 — every mutation detected (see the remediation report §11) |
+| Model/migration drift | `alembic check` (as migrator, disposable DB and dev DB via `migrate`) | **RUN** 2026-12-06 — "No new upgrade operations detected" (both) |
+| Migration round trip | `alembic downgrade 0004_role_separation_rls_audit` → `upgrade head` (disposable DB only) | **RUN** 2026-12-06 — clean |
+| Fresh-DB migration | provision → `alembic upgrade head` from empty | **RUN** 2026-12-06 — 0001→0005 as `placeme_owner`; `alembic heads` = `0005_default_acl_member_insert (head)` only |
+| Dev DB migration | `docker compose --profile tools run --rm migrate` after a verified backup | **RUN** 2026-12-06 — `0004 → 0005`; row counts unchanged |
+| Provisioning idempotency | run `provision_roles.sh` twice | **RUN** 2026-12-05 — second run succeeds, attributes unchanged |
+| Backend type check | — | NOT CONFIGURED (no mypy) |
+| Frontend lint | `docker compose exec -T frontend npx eslint .` | **RUN** 2026-12-06 — exit 0; 0 errors, 5 `react-refresh/only-export-components` warnings |
+| Frontend types | `npm run typecheck` (= `tsc -b`) | **RUN** 2026-12-06 (final corrections) — clean; 23 `src` files + 2 config files checked; an injected error in a scratch copy fails with exit 2. *Correction:* the earlier `npx tsc --noEmit` checked **0 files** (root `tsconfig.json` `"files": []`) and must not be cited as type-check evidence |
+| Frontend tests | `npx vitest run` | **RUN** 2026-12-06 — **11 passed** (2 files) |
+| Frontend build | `npx vite build --outDir "$(mktemp -d)" --emptyOutDir` | **RUN** 2026-12-06 — success (234.85 kB JS) |
+| Compose | `docker compose config -q`; `docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q` | **RUN** 2026-12-06 — both valid; resolved env names/ports inspected per service |
+| Smoke | `./scripts/smoke_check.sh` | RECOMMENDED — equivalent HTTP probes run 2026-12-05 (all expected codes) |
 
-## 4. Procedure: full backend test run against an isolated throwaway database
+## 4. Procedure: full backend suite against a disposable database
 
-**RUN** on 2026-12-05 (15 passed). This leaves the dev database untouched.
+**RUN** 2026-12-06 (132 passed, 0 skipped). Since the remediation the backend container no longer carries `MIGRATION_DATABASE_URL`; the procedure passes the **disposable** database's throwaway URLs explicitly with `-e NAME` (value taken from the shell environment, not the command line). The dev database is not touched. Secrets are generated locally, kept in shell variables, and never printed.
 
 ```bash
-# 1. Start a disposable PostgreSQL 16 on the compose network (no volume; removed on stop)
-PW=$(python3 -c "import secrets; print(secrets.token_hex(12))")
+# 1. Disposable PostgreSQL 16 on the compose network (no volume; removed on stop)
+ADMIN_PW=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+export PLACEME_APP_PASSWORD=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+export PLACEME_MIGRATOR_PASSWORD=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 docker run -d --rm --name placeme-test-pg --network placeme_placeme_net \
-  -e POSTGRES_USER=audit -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB=audit_test postgres:16-alpine
-until docker exec placeme-test-pg pg_isready -U audit -d audit_test; do sleep 1; done
+  -e POSTGRES_USER=tadmin -e POSTGRES_PASSWORD="$ADMIN_PW" -e POSTGRES_DB=placeme_test postgres:16-alpine
+until docker exec placeme-test-pg pg_isready -U tadmin -d placeme_test; do sleep 1; done
 
-# 2. Run migrations + tests in the backend container with DATABASE_URL overridden for this exec only
-URL="postgresql+asyncpg://audit:${PW}@placeme-test-pg:5432/audit_test"
-docker compose exec -T -e DATABASE_URL="$URL" -e APP_ENV=test backend alembic upgrade head
-docker compose exec -T -e DATABASE_URL="$URL" -e RUN_LIVE_DB_TESTS=1 -e APP_ENV=test \
-  -e PYTHONDONTWRITEBYTECODE=1 backend pytest -v -p no:cacheprovider
+# 2. Provision roles exactly as in production
+PSQL_DOCKER_CONTAINER=placeme-test-pg ./scripts/db/provision_roles.sh
 
-# 3. Dispose
+# 3. Migrate as the migrator, then run the suite with the runtime credentials
+H=placeme-test-pg:5432/placeme_test
+export DATABASE_URL="postgresql+asyncpg://placeme_app:${PLACEME_APP_PASSWORD}@${H}"
+export MIGRATION_DATABASE_URL="postgresql+asyncpg://placeme_migrator:${PLACEME_MIGRATOR_PASSWORD}@${H}"
+export TEST_ADMIN_DATABASE_URL="postgresql+asyncpg://tadmin:${ADMIN_PW}@${H}"
+run() { docker compose exec -T -e DATABASE_URL -e MIGRATION_DATABASE_URL -e TEST_ADMIN_DATABASE_URL \
+  -e MIGRATION_DB_ROLE=placeme_owner -e RUN_LIVE_DB_TESTS=1 -e APP_ENV=test \
+  -e PYTHONDONTWRITEBYTECODE=1 backend "$@"; }
+run alembic upgrade head
+run alembic check
+run pytest -v -p no:cacheprovider
+
+# 4. Dispose
 docker stop placeme-test-pg
 ```
 
-Notes:
-- The compose network name is `<project>_placeme_net` (here `placeme_placeme_net`); check with `docker network ls`.
-- Shells that do not word-split variables (zsh) may need the commands wrapped in a bash script.
-- The throwaway server's `audit` user is a superuser, exactly like the dev DB — this procedure verifies behaviour, **not** runtime-role RLS enforcement (Phase 01).
-- A repo-provided helper (or a pytest fixture that provisions an isolated DB and cleans up) is a Phase 01 candidate; it does not exist yet.
+Notes: zsh users should run this in `bash`. `TEST_ADMIN_DATABASE_URL` is **required** for a passing live run (without it two tests skip and the run fails by design). Never point these variables at the dev database (`placeme` is refused by the guard). The backend container must have been recreated after Phase 01 so it carries the new code.
 
-## 5. Database and migration testing
+## 5. Tenant-isolation matrix (EC-TST-2) — status
 
-| Test | Status |
-|---|---|
-| `alembic upgrade head` on a fresh DB | **RUN** 2026-12-05 (throwaway DB: 0001→0002→0003) and in CI |
-| `alembic downgrade` round trip | RECOMMENDED — never run |
-| Single head (`alembic heads`) | RECOMMENDED |
-| Model/migration drift (`alembic check`) | RECOMMENDED — the dev guide claims CI runs it; **CI does not** |
-| Constraint tests (unique, FK, check) | RECOMMENDED — only exercised incidentally |
-| Read-only catalogue checks (roles, RLS flags, policies) | **RUN** 2026-12-05 — see `IMPLEMENTATION_STATUS.md` verification record |
-
-## 6. Tenant-isolation testing
-
-Required for every tenant-owned table (EC-TST-2). Minimum matrix, **run as the runtime role**:
-
-| Case | Expected |
-|---|---|
-| Tenant A context reads Tenant B row by id | 0 rows / 404 |
-| No tenant context | 0 rows (fail closed) |
-| Insert row with Tenant B `tenant_id` under Tenant A context | rejected (`WITH CHECK`) |
-| Pooled connection reused after a request | context empty |
-| API: spoofed `X-Tenant-ID` | 403 |
-| API: guessed UUID of another tenant's resource | 404 |
-
-Current coverage: API cases and the `SET LOCAL ROLE placeme_app` read check are **RUN**; the remaining cases were checked **ad hoc via SQL on a throwaway DB** (2026-12-05), not as automated tests.
-
-## 7. Docker health checks and end-to-end
-
-- Compose health checks: Postgres `pg_isready`; backend `/health/live` (stdlib urllib); frontend HTTP fetch. All three reported `healthy` on 2026-12-05.
-- Probes **RUN** 2026-12-05: `/health/live`, `/health/ready`, frontend-proxied `/health/ready`, `/api/v1/tenants`, `/docs` → 200; `/auth/me`, `/students` unauthenticated → 401; CORS preflight from an untrusted origin → 400.
-- **E2E / browser tests: NOT IMPLEMENTED.** Phase 04 will define the Demo Zero scenario. Persistence across container restart: UNVERIFIED.
-
-## 8. Safe test-data practices
-
-- Use unique suffixes in names/emails (as the existing integration test does) and an isolated DB.
-- Demo accounts come only from `seed_demo` and are for local use; do not reuse their password anywhere real.
-- Do not commit generated data, `.pytest_cache`, `.ruff_cache`, `dist/` (all gitignored).
-- Record exact command, counts, date and commit in the phase report whenever a result is cited.
-
-## 9. CI
-
-| Workflow | Runs | Gaps |
+| Case (runtime role, real credentials) | Expected | Status |
 |---|---|---|
-| `ci-backend.yml` | uv sync, ruff check/format, `alembic upgrade head`, `pytest -v` with `RUN_LIVE_DB_TESTS=1` (Postgres 16 service) | Superuser DB role (KI-21); no `alembic check`; no type check |
-| `ci-frontend.yml` | `npm ci`, lint, typecheck, vitest, build | — |
-| *(documented but absent)* `ci-docker.yml` | — | NOT IMPLEMENTED |
+| Tenant A context reads tenant B row | 0 rows / API 404 | **RUN** (automated) |
+| No tenant context | 0 rows in every RLS table | **RUN** (automated) |
+| Insert tenant B row under tenant A context | RLS violation | **RUN** (automated) |
+| Update tenant B row under tenant A context | 0 rows (policy) / permission denied (runtime has no UPDATE) | **RUN** (automated) |
+| Pooled connection reused | context empty | **RUN** (automated, same `pg_backend_pid`) |
+| Session-level context (`set_config(..., false)`) then check-in | context empty on next checkout; next transaction sees 0 rows | **RUN** 2026-12-06 (automated) |
+| Pool reset fails | connection discarded (new `pg_backend_pid`) | **RUN** 2026-12-06 (automated) |
+| Forged context inserts `tnp_admin`/`assessor` membership | RLS violation (42501) | **RUN** 2026-12-06 (automated) |
+| Rollback | context empty | **RUN** (automated) |
+| Spoofed `X-Tenant-ID` / foreign tenant switch | 403 | **RUN** (automated) |
+| Revoked membership | 403 on next request | **RUN** (automated) |
+| Same checks on the live dev DB via `psql` as `placeme_app` | as above | **RUN** 2026-12-05 (manual, read-only + rolled-back insert) |
 
-Remote GitHub Actions run results: **UNVERIFIED**.
+## 6. End-to-end and Docker
+
+- Compose health checks all `healthy` after Phase 01 (backend/frontend recreated; Postgres untouched).
+- Live HTTP probes **RUN** 2026-12-05 against the dev stack: health 200, `/tenants` → `[{slug,name}]`, register → 403, demo logins (student, T&P, multi-role selection/switching), role-gated create, logout, OpenAPI 13 operations, `/docs` 200, frontend proxy 200.
+- **Browser E2E tests: NOT IMPLEMENTED** (Phase 04). Persistence across container restart: UNVERIFIED.
+
+## 7. Safe test-data practices
+
+- Per-test unique suffixes (`World` fixture in `conftest.py`); a disposable DB per run.
+- Fixtures use the owner engine; assertions use the runtime engine.
+- Demo accounts come only from `seed_demo`; never reuse their password anywhere real.
+- Record command, counts, date and commit in the phase report for every cited result.
+
+## 8. CI
+
+| Workflow | Runs | Status |
+|---|---|---|
+| `ci-backend.yml` | uv sync → ruff → **provision roles** (host `psql`, CI-only throwaway passwords) → `alembic upgrade head` as migrator → `alembic check` → `pytest -v` with runtime credentials + admin-refusal tests (`RUN_LIVE_DB_TESTS=1`, so any skip fails the job) | Updated in Phase 01 and the remediation; **not executed yet** (triggers only on `main` pushes/PRs; nothing pushed) — UNVERIFIED. Requires `psql` ≥ 15 on the runner (`\getenv`) |
+| `ci-frontend.yml` | `npm ci`, lint, typecheck, vitest, build | unchanged; remote run UNVERIFIED |
+| `ci-docker.yml` | — | NOT IMPLEMENTED |

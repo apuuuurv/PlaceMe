@@ -17,9 +17,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   formatRoleLabel,
+  getLandingPath,
   getRoleDashboardPath,
   useAuth,
 } from "@/features/auth/AuthContext";
+import { ApiError, type Role } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 
 interface AppShellProps {
@@ -29,13 +31,42 @@ interface AppShellProps {
 
 export function AppShell({ statusSnapshot, onRefreshStatus }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const { session, logout, changeTenant } = useAuth();
   const navigate = useNavigate();
 
-  const workspacePath = getRoleDashboardPath(session?.active_role);
+  const workspacePath = session?.active_role
+    ? getRoleDashboardPath(session.active_role)
+    : getLandingPath(session);
   const activeMembership = session?.memberships.find(
     (m) => m.tenant_id === session.active_tenant_id,
   );
+  // Memberships are per (tenant, role); the college switcher needs each tenant once.
+  const tenantOptions = Array.from(
+    new Map(
+      (session?.memberships ?? []).map((m) => [m.tenant_id, m.tenant_name]),
+    ),
+  );
+
+  async function handleContextChange(tenantId: string, role?: Role) {
+    setSwitchError(null);
+    setSwitching(true);
+    try {
+      const next = await changeTenant(tenantId, role);
+      setMobileMenuOpen(false);
+      // The new tenant may grant a different role (or require choosing one).
+      navigate(getLandingPath(next), { replace: true });
+    } catch (err) {
+      setSwitchError(
+        err instanceof ApiError
+          ? err.message
+          : "Could not switch context. Please try again.",
+      );
+    } finally {
+      setSwitching(false);
+    }
+  }
 
   const navItems = [
     { to: workspacePath, label: "Workspace", icon: LayoutDashboard, end: true },
@@ -98,19 +129,52 @@ export function AppShell({ statusSnapshot, onRefreshStatus }: AppShellProps) {
             </div>
           )}
 
-          {session && session.memberships.length > 1 && (
+          {session && tenantOptions.length > 1 && (
             <select
               aria-label="Switch college"
               value={session.active_tenant_id ?? ""}
-              onChange={(e) => void changeTenant(e.target.value)}
+              disabled={switching}
+              onChange={(e) => void handleContextChange(e.target.value)}
               className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs"
             >
-              {session.memberships.map((m) => (
-                <option key={m.tenant_id} value={m.tenant_id}>
-                  {m.tenant_name}
+              {tenantOptions.map(([tenantId, tenantName]) => (
+                <option key={tenantId} value={tenantId}>
+                  {tenantName}
                 </option>
               ))}
             </select>
+          )}
+
+          {session?.active_tenant_id && session.available_roles.length > 1 && (
+            <select
+              aria-label="Switch role"
+              value={session.active_role ?? ""}
+              disabled={switching}
+              onChange={(e) =>
+                void handleContextChange(
+                  session.active_tenant_id as string,
+                  e.target.value as Role,
+                )
+              }
+              className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs"
+            >
+              {!session.active_role && (
+                <option value="" disabled>
+                  Select a role
+                </option>
+              )}
+              {session.available_roles.map((role) => (
+                <option key={role} value={role}>
+                  {formatRoleLabel(role)}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {switchError && (
+            <p role="alert" className="text-xs text-red-700">
+              {switchError}
+            </p>
           )}
 
           <Button
